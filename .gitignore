@@ -3,3 +3,4 @@ wheels/
 *.whl
 __pycache__/
 *.pyc
+config.json

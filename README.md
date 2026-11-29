@@ -98,6 +98,17 @@ mv yolo26n.onnx yolo26n-320-int8.onnx
 
 and a `yolo26n-320.names.txt` file with one class name per line (COCO order).
 
+## Web settings page
+
+Open **http://&lt;zero-address&gt;:8080** from a phone or laptop on the same Wi-Fi:
+
+- live OSD picture (~8 fps) — see what the drone sees without goggles;
+- status: video source, AI fps, telemetry, battery, RSSI, GPS, target and follow state, switch positions;
+- every setting (camera, PAL/NTSC, AI classes and threshold, UART, lock/follow channels…) with a
+  *Save & restart* button. Settings go to `config.json`; command-line options still override it.
+
+Turn it off with `--web 0`.
+
 ## Try it on a PC (no hardware)
 
 ```bash
@@ -129,6 +140,7 @@ python3 fpv_osd.py --no-ai            # OSD only
 | `--follow-ch` | `9` | RC channel of the FOLLOW switch |
 | `--sel-ch` | `8` | RC channel of a pot that picks the target left/right (0 = nearest to centre) |
 | `--no-horizon` | | hide the artificial horizon |
+| `--web` | `8080` | settings web page port, 0 = off |
 
 ### Target lock
 

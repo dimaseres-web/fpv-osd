@@ -1056,10 +1056,10 @@ def main():
     ap.add_argument("--video", default="auto",
                     help="auto | csi | /dev/videoN | rtsp://... | file.mp4 (auto: USB device, else CSI camera)")
     ap.add_argument("--model", default=str(HERE / "yolo26n-320-int8.onnx"))
-    ap.add_argument("--conf", type=float, default=0.4)
+    ap.add_argument("--conf", type=float, default=0.4, help="detection confidence threshold 0..1")
     ap.add_argument("--classes", default="person,car,truck,bus,motorcycle,bicycle",
                     help="comma list of classes to show, empty = all")
-    ap.add_argument("--threads", type=int, default=3)
+    ap.add_argument("--threads", type=int, default=3, help="CPU threads for the AI (Zero 2 W has 4)")
     ap.add_argument("--std", choices=["pal", "ntsc", "auto"], default="pal",
                     help="TV standard of the grabber input (output size is --size)")
     ap.add_argument("--uart", default="/dev/serial0")
@@ -1067,10 +1067,10 @@ def main():
     ap.add_argument("--proto", choices=["auto", "mavlink", "msp"], default="auto")
     ap.add_argument("--fb", default="/dev/fb0", help="framebuffer, or 'window' for a desktop window")
     ap.add_argument("--size", default="720x576", help="OSD canvas size (PAL 720x576, NTSC 720x480)")
-    ap.add_argument("--fps", type=float, default=25)
+    ap.add_argument("--fps", type=float, default=25, help="OSD frame rate")
     ap.add_argument("--cells", type=int, default=0, help="battery cells for voltage warning colour (0 = off)")
-    ap.add_argument("--no-horizon", dest="horizon", action="store_false")
-    ap.add_argument("--no-ai", action="store_true")
+    ap.add_argument("--no-horizon", dest="horizon", action="store_false", help="show the artificial horizon")
+    ap.add_argument("--no-ai", action="store_true", help="turn the AI detection off (OSD only)")
     ap.add_argument("--demo", action="store_true", help="fake video/telemetry/targets, no hardware needed")
     ap.add_argument("--shot", help="save one OSD frame to this PNG after --shot-at seconds and exit")
     ap.add_argument("--shot-at", type=float, default=3.0)
@@ -1082,6 +1082,9 @@ def main():
     ap.add_argument("--follow-yaw", type=float, default=30, help="ArduPilot: max yaw rate, deg/s")
     ap.add_argument("--lock-ch", type=int, default=7, help="RC channel of the 3-pos target lock switch (0 = off)")
     ap.add_argument("--sel-ch", type=int, default=8, help="RC channel of the target selector pot (0 = nearest to centre)")
+    ap.add_argument("--web", type=int, default=8080, help="settings web page port (0 = off)")
+    from web_ui import WebUI, load_config
+    ap.set_defaults(**load_config())          # config.json from the web page; command-line options win
     a = ap.parse_args()
 
     W, H = map(int, a.size.lower().split("x"))
@@ -1114,6 +1117,30 @@ def main():
 
     tgt = Targeter(a.lock_ch, a.sel_ch) if a.lock_ch else None
     fol = Follower(a.follow, a.follow_ch, a.follow_speed, a.follow_yaw) if tgt and a.follow != "off" else None
+    web = None
+    if a.web:
+        def state():
+            s = tm.snapshot()
+            live = s["last"] and time.monotonic() - s["last"] < 3
+            ch = lambda n: (s["rc"][n - 1] if s["rc"] and n and len(s["rc"]) >= n else None)
+            return {
+                "video": f"{getattr(grab, 'kind', None) or 'DEMO'} ok" if grab.ok else "no video",
+                "ai": f"{det.get()[1]:.1f} fps" if det else "off",
+                "link": s["proto"] if live else "no telemetry",
+                "armed": "ARMED" if s["armed"] else "disarmed", "mode": s["mode"],
+                "batt": f"{s['volt']:.1f} V" if s["volt"] else None,
+                "rssi": f"{s['rssi']}%" if s["rssi"] is not None else None,
+                "gps": f"{s['sats']} sats" if s["sats"] is not None else None,
+                "target": tgt.state if tgt else "off",
+                "follow": (f"{fol.state} {fol.why}" if fol else "off"),
+                "lock_sw": ch(a.lock_ch), "follow_sw": ch(a.follow_ch)}
+
+        def sources():
+            src = ["auto", "csi"] + usb_video_devices()
+            return src + ["rtsp://192.168.1.10:554/stream"]
+        web = WebUI(a.web, ap, a, state, sources)
+        web.start()
+        print(f"web: http://<this-address>:{a.web}", flush=True)
     blank = np.full((H, W, 3), 40, np.uint8)
     period = 1 / a.fps
     nxt = time.monotonic()
@@ -1131,7 +1158,10 @@ def main():
                 if cmd:
                     with tm.lock:
                         tm.cmd, tm.cmd_t = cmd, time.monotonic()
-            out.show(compose(base, tm, dets, afps, ok, a, tgt, fol))
+            img = compose(base, tm, dets, afps, ok, a, tgt, fol)
+            if web:
+                web.set_frame(img)
+            out.show(img)
             nxt += period
             delay = nxt - time.monotonic()
             if delay > 0:
