@@ -45,7 +45,7 @@ camera ─► USB grabber ─► Zero 2 W ─► composite ─► VTX ─► gog
 ## Install
 
 ```bash
-git clone https://github.com/<you>/fpv-osd ~/fpv-osd
+git clone https://github.com/dimaseres-web/fpv-osd ~/fpv-osd
 cd ~/fpv-osd
 # put the model next to the script (see "Model" below), then:
 bash setup_pi.sh      # UART, composite out, packages, service
