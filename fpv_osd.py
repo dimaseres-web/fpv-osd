@@ -252,16 +252,17 @@ def telemetry_thread(port, baud, proto, tm, stop):
     except ImportError:
         print("pyserial missing: telemetry off", flush=True)
         return
-    bauds = [baud] if baud else [115200, 57600, 921600, 230400, 460800]
+    net = "://" in port                       # e.g. socket://127.0.0.1:5762 (SITL, mavlink-router)
+    bauds = [baud] if baud or net else [115200, 57600, 921600, 230400, 460800]
     while not stop.is_set():
-        if not os.path.exists(port):
+        if not net and not os.path.exists(port):
             time.sleep(2)
             continue
         for bd in bauds:
             if stop.is_set():
                 return
             try:
-                ser = serial.Serial(port, bd, timeout=0.05)
+                ser = serial.serial_for_url(port, bd or 115200, timeout=0.05)
             except Exception as e:  # noqa: BLE001
                 print(f"uart {port}: {e}", flush=True)
                 time.sleep(2)
@@ -730,10 +731,12 @@ class Follower:
         self.last_seq, self.seq_t = -1, 0.0
         self.us = [1500, 1500]         # Betaflight pitch, yaw sticks (slew-limited)
         self.boot = time.monotonic()
+        self.i_fwd, self.t_prev = 0.0, time.monotonic()
 
     def _block(self, why):
         self.state, self.why = "hold", why
         self.yaw = self.fwd = 0.0
+        self.i_fwd = 0.0
 
     def update(self, tm, tgt, seq, video_ok):
         now = time.monotonic()
@@ -742,7 +745,7 @@ class Follower:
         s = tm.snapshot()
         sw = Targeter._ch(s["rc"], self.ch)
         if self.mode == "off" or sw is None or sw < 1700:
-            self.state, self.why, self.h0 = "off", "", None
+            self.state, self.why, self.h0, self.i_fwd = "off", "", None, 0.0
             self.yaw = self.fwd = 0.0
             self.us = [1500, 1500]
             return None
@@ -763,6 +766,8 @@ class Follower:
             self._block("LOW RSSI")
         elif tgt is None or tgt.state != "lock":
             self._block({"lost": "TARGET LOST"}.get(tgt.state if tgt else "", "NO LOCK"))
+        elif now - tgt.seen > 0.45:                     # not in the last ~2 detections: don't steer on an old box
+            self._block("TARGET HIDDEN")
         else:
             x1, y1, x2, y2 = tgt.locked[1]
             ex, h = (x1 + x2) / 2 - 0.5, y2 - y1
@@ -771,12 +776,21 @@ class Follower:
             self.state, self.why = "follow", ""
             yaw = 0.0 if abs(ex) < 0.03 else max(-1.0, min(1.0, ex * 2.5))
             fwd = 0.0
+            dt = min(now - self.t_prev, 0.2)
             if self.mode == "full" and self.h0:
-                err = (self.h0 - h) / self.h0           # >0: target got smaller = further away
-                fwd = 0.0 if abs(err) < 0.12 else max(-1.0, min(1.0, err * 1.5))
+                # range error from the box height (size ~ 1/distance): >0 = target further than at lock
+                err = self.h0 / max(h, 1e-3) - 1.0
+                err = max(-0.6, min(1.5, err))
+                if abs(err) < 0.08:
+                    err = 0.0
+                # PI: the integral removes the lag behind a target that keeps walking away
+                self.i_fwd = max(-0.5, min(0.7, self.i_fwd + err * 0.25 * dt))
+                fwd = max(-1.0, min(1.0, err * 2.0 + self.i_fwd))
                 if h > 0.5 or abs(ex) > 0.25:           # too close, or not in front of us: no approach
                     fwd = min(fwd, 0.0)
+                    self.i_fwd = min(self.i_fwd, 0.0)
             self.yaw, self.fwd = yaw, fwd
+        self.t_prev = now
         return self.command(s)
 
     def command(self, s):
@@ -1062,7 +1076,7 @@ def main():
     ap.add_argument("--threads", type=int, default=3, help="CPU threads for the AI (Zero 2 W has 4)")
     ap.add_argument("--std", choices=["pal", "ntsc", "auto"], default="pal",
                     help="TV standard of the grabber input (output size is --size)")
-    ap.add_argument("--uart", default="/dev/serial0")
+    ap.add_argument("--uart", default="/dev/serial0", help="FC serial port, or socket://host:port (SITL)")
     ap.add_argument("--baud", type=int, default=0, help="0 = try common rates")
     ap.add_argument("--proto", choices=["auto", "mavlink", "msp"], default="auto")
     ap.add_argument("--fb", default="/dev/fb0", help="framebuffer, or 'window' for a desktop window")

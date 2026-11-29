@@ -190,6 +190,34 @@ motors respond in the right direction (target on the right → yaw right). Then 
 (`sudo systemctl stop fpv-osd`) with FOLLOW on and check what the FC does with no commands. First real
 test: `--follow yaw` only, high and away from people.
 
+### Simulation (ArduPilot SITL)
+
+`sim/sitl_follow.py` flies the whole loop against ArduCopter SITL: SITL flies the drone, the script plays
+the camera + AI (a walking person projected into a virtual camera from the drone's real pose, 5 Hz,
+0.2 s latency, a parked car as a distractor) and the **same** Targeter/Follower code sends commands
+through fpv_osd's own MAVLink link.
+
+```bash
+arducopter -S --model + --defaults copter.parm -I0     # in the ArduPilot tree / WSL
+python sim/sitl_follow.py                              # ~2 min, prints a report + docs/sitl_follow.png
+```
+
+![SITL follow](docs/sitl_follow.png)
+
+Result of the last run (`--follow full`, person walking 1.5 m/s, straight → turn → circle):
+
+| Check | Result |
+|---|---|
+| heading error to the person while following | median 6°, 95 % < 10° |
+| distance kept (15 m at lock) | median 15.5 m, 12–20 m |
+| person hidden for 3 s | HOLD after 0.6 s (`TARGET HIDDEN` → `TARGET LOST`), re-acquired when visible again |
+| AI stalls for 2 s | HOLD (`AI STALLED`) |
+| FOLLOW switch off | commands stop, ArduPilot stops the drone by itself (< 0.1 m/s) |
+
+The first version of the simulation found two real bugs that are now fixed: it kept steering on the
+last box for 1.5 s after the person disappeared, and with a P-only distance loop it fell 14 m behind a
+walking person (now PI).
+
 ## Troubleshooting
 
 | Symptom | Cause |
