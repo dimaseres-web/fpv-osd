@@ -2,11 +2,11 @@
 
 > 🇺🇦 Бортовий комп'ютер для FPV-дрона на Raspberry Pi Zero 2 W: ІІ-детекція людей і техніки,
 > повний OSD з телеметрією польотника (Betaflight MSP / ArduPilot MAVLink), захоплення цілі
-> тумблером з пульта, вихід на аналоговий відеопередавач. Спробувати без заліза: `python fpv_osd.py --demo --fb window`.
+> тумблером з пульта, безпечне автостеження за ціллю, вихід на аналоговий відеопередавач. Спробувати без заліза: `python fpv_osd.py --demo --fb window`.
 
-| Select | Lock | OSD |
-|---|---|---|
-| ![select](docs/osd-select.png) | ![lock](docs/osd-lock.png) | ![osd](docs/osd-off.png) |
+| Select | Lock | Follow | OSD |
+|---|---|---|---|
+| ![select](docs/osd-select.png) | ![lock](docs/osd-lock.png) | ![follow](docs/osd-follow.png) | ![osd](docs/osd-off.png) |
 
 Turns a Raspberry Pi Zero 2 W into an onboard video computer for an FPV drone:
 
@@ -107,6 +107,8 @@ python3 fpv_osd.py --no-ai            # OSD only
 | `--conf` | `0.4` | detection threshold |
 | `--cells` | `0` | battery cells (0 = auto from voltage) |
 | `--lock-ch` | `7` | RC channel of the 3-pos target lock switch (0 = off) |
+| `--follow` | `off` | auto-follow: `yaw` (turn only) or `full` (turn + keep distance) |
+| `--follow-ch` | `9` | RC channel of the FOLLOW switch |
 | `--sel-ch` | `8` | RC channel of a pot that picks the target left/right (0 = nearest to centre) |
 | `--no-horizon` | | hide the artificial horizon |
 
@@ -122,6 +124,41 @@ Assign a 3-position switch on the radio to the `--lock-ch` channel:
 
 RC channels are read from the FC (MSP_RC on Betaflight, RC_CHANNELS on MAVLink), so nothing extra
 needs wiring.
+
+### Auto-follow (`--follow yaw|full`)
+
+The drone turns to keep the locked target in the centre (`yaw`), and optionally moves forward/back to
+keep the distance it had at the moment of locking (`full`, judged by the box size).
+It is **off by default** and is built so the pilot can always take over:
+
+| Safety layer | What it does |
+|---|---|
+| FOLLOW switch on the radio (`--follow-ch`) | the **same switch** turns on *MSP OVERRIDE* (Betaflight) or *GUIDED* (ArduPilot) in the FC. Switch down = the FC ignores the Pi completely, even if the Pi hangs |
+| Pilot keeps throttle and roll | Betaflight: only pitch and yaw are taken over (`msp_override_channels_mask = 6`) |
+| Hard limits | Betaflight: yaw ±120 µs, pitch +60/−40 µs around centre, slew-rate limited. ArduPilot: `--follow-speed` (2 m/s) and `--follow-yaw` (30°/s) |
+| Hold when in doubt | target LOST, no lock, AI stalled > 0.6 s, no video, telemetry older than 1 s, disarmed, RSSI < 30 %, ArduPilot not in GUIDED / not a copter → centred sticks / zero velocity, reason shown on the OSD (`FOLLOW HOLD: …`) |
+| No chasing | never moves closer if the target fills more than half of the frame or is off to the side |
+| Link loss | ArduPilot stops by itself if velocity commands stop for 3 s |
+
+**Betaflight setup.** The firmware must include MSP override (Betaflight cloud build → *Custom defines* →
+`USE_MSP_OVERRIDE`). Then in the CLI:
+
+```
+set msp_override_channels_mask = 6
+save
+```
+
+In *Modes*, put **MSP OVERRIDE** on the FOLLOW switch, and fly in **ANGLE** mode.
+Run with `--follow yaw --follow-ch <switch channel>`.
+
+**ArduPilot setup (copter).** Put **GUIDED** on a flight-mode switch position and point `--follow-ch` at
+the channel of that switch (`FLTMODE_CH`), so selecting GUIDED is what turns following on.
+GUIDED needs a position estimate (GPS, or optical flow / external navigation).
+
+**Before the first flight:** props off, armed on the bench, lock a person, flip FOLLOW and check that the
+motors respond in the right direction (target on the right → yaw right). Then stop the service
+(`sudo systemctl stop fpv-osd`) with FOLLOW on and check what the FC does with no commands. First real
+test: `--follow yaw` only, high and away from people.
 
 ## Troubleshooting
 

@@ -45,6 +45,8 @@ class Telemetry:
         self.throttle = None
         self.msg, self.msg_t = None, 0.0
         self.rc = None             # RC channels in microseconds, index 0 = channel 1
+        self.copter = None         # MAVLink: vehicle is a multicopter (GUIDED velocity works)
+        self.cmd, self.cmd_t = None, 0.0   # outgoing follow command frame for the FC link
 
     def set(self, **kw):
         with self.lock:
@@ -130,7 +132,8 @@ class MavParser:
             if typ in (6, 27):     # GCS / ADSB: not the vehicle
                 return
             modes = PLANE if typ == 1 else COPTER
-            t.set(proto="MAVLink", armed=bool(base & 128), mode=modes.get(custom, f"MODE{custom}"))
+            t.set(proto="MAVLink", armed=bool(base & 128), mode=modes.get(custom, f"MODE{custom}"),
+                  copter=typ in (2, 3, 4, 13, 14, 15))
         elif mid == 1:
             mv, ca = struct.unpack_from("<Hh", p, 14)
             pct = struct.unpack_from("<b", p, 30)[0]
@@ -161,7 +164,7 @@ class MavParser:
 
 
 def mav_frame(seq, msgid, payload):
-    extra = {0: 50, 66: 148}[msgid]
+    extra = {0: 50, 66: 148, 84: 143}[msgid]
     body = bytes([len(payload), seq & 0xFF, 255, 190, msgid]) + payload
     return b"\xFE" + body + struct.pack("<H", x25(body + bytes([extra])))
 
@@ -170,6 +173,13 @@ def mav_requests(seq):
     hb = mav_frame(seq, 0, struct.pack("<IBBBBB", 0, 6, 8, 0, 0, 3))    # GCS heartbeat
     req = mav_frame(seq + 1, 66, struct.pack("<HBBBB", 10, 1, 1, 0, 1))  # all streams, 10 Hz
     return hb + req
+
+
+def msp_frame(cmd, payload):
+    ck = len(payload) ^ cmd
+    for x in payload:
+        ck ^= x
+    return b"$M<" + bytes([len(payload), cmd]) + payload + bytes([ck])
 
 
 def msp_req(cmd):
@@ -305,6 +315,11 @@ def run_link(ser, kind, tm, stop):
                 ser.write(msp_req(MSP_POLL[k % len(MSP_POLL)]))
                 k += 1
                 nxt = now + 0.02
+        with tm.lock:
+            cmd, cmd_t = tm.cmd, tm.cmd_t
+            tm.cmd = None
+        if cmd and now - cmd_t < 0.3:      # only fresh commands; a stale one is dropped
+            ser.write(cmd)
         try:
             data = ser.read(512)
         except Exception:  # noqa: BLE001  (unplugged)
@@ -490,7 +505,7 @@ class Demo(threading.Thread):
                         alt=42 + 5 * math.sin(t * 0.2), climb=math.cos(t * 0.2), gspeed=12.5,
                         sats=14, fix=3, rssi=92, mode="ANGLE", armed=True,
                         lat=lat0 + d / 111320 * math.cos(t * 0.05), lon=lon0 + d / 71500 * math.sin(t * 0.05),
-                        rc=[1500, 1500, 1200, 1500, 1000, 1000, sw, 1500])
+                        rc=[1500, 1500, 1500, 1200, 1000, 1000, sw, 1500, sw])
             if self.tm.home is None:
                 self.tm.home = (lat0, lon0)
             with self.lock:
@@ -599,6 +614,106 @@ class Targeter:
             return None
         cx, cy = _center(self.locked[1])
         return (cx - 0.5) * 2, (cy - 0.5) * 2
+
+
+# ----------------------------------------------------------------------------- follow
+
+class Follower:
+    """Turns a locked target into gentle stick / velocity commands for the flight controller.
+
+    Safety model (every layer can stop it on its own):
+      1. off unless started with --follow yaw|full;
+      2. the pilot's FOLLOW switch (--follow-ch) must be high - the same switch enables
+         MSP OVERRIDE (Betaflight) / GUIDED (ArduPilot), so flipping it down gives control back
+         in the flight controller itself, even if this program hangs;
+      3. only while the target is LOCKED, detections are fresh, telemetry is live and the drone armed;
+      4. Betaflight: only pitch + yaw are taken over (throttle and roll stay with the pilot),
+         the sticks are limited and slew-rate limited; any doubt -> centred sticks (level hover in ANGLE);
+         ArduPilot: body-frame velocity + yaw rate in GUIDED, capped speed, zero when in doubt;
+         if commands stop, ArduPilot stops by itself after 3 s;
+      5. never moves closer when the target already fills the frame, never chases a LOST target.
+    """
+
+    YAW_US, PITCH_FWD_US, PITCH_BACK_US = 120, 60, 40   # Betaflight stick limits around 1500
+    SLEW_US = 15                                       # max stick change per frame (25 fps)
+
+    def __init__(self, mode, follow_ch, speed, yaw_rate):
+        self.mode, self.ch, self.speed, self.yaw_rate = mode, follow_ch, speed, math.radians(yaw_rate)
+        self.state, self.why = "off", ""
+        self.h0 = None                 # target height at lock time = distance to keep
+        self.yaw = self.fwd = 0.0      # current command, -1..1
+        self.last_seq, self.seq_t = -1, 0.0
+        self.us = [1500, 1500]         # Betaflight pitch, yaw sticks (slew-limited)
+        self.boot = time.monotonic()
+
+    def _block(self, why):
+        self.state, self.why = "hold", why
+        self.yaw = self.fwd = 0.0
+
+    def update(self, tm, tgt, seq, video_ok):
+        now = time.monotonic()
+        if seq != self.last_seq:
+            self.last_seq, self.seq_t = seq, now
+        s = tm.snapshot()
+        sw = Targeter._ch(s["rc"], self.ch)
+        if self.mode == "off" or sw is None or sw < 1700:
+            self.state, self.why, self.h0 = "off", "", None
+            self.yaw = self.fwd = 0.0
+            self.us = [1500, 1500]
+            return None
+        mav = s["proto"] == "MAVLink"
+        if not s["last"] or now - s["last"] > 1.0:
+            self._block("NO TELEMETRY")
+        elif not s["armed"]:
+            self._block("DISARMED")
+        elif mav and not s["copter"]:
+            self._block("COPTER ONLY")
+        elif mav and s["mode"] != "GUIDED":
+            self._block("SET GUIDED")
+        elif not video_ok:
+            self._block("NO VIDEO")
+        elif now - self.seq_t > 0.6:
+            self._block("AI STALLED")
+        elif s["rssi"] is not None and s["rssi"] < 30:
+            self._block("LOW RSSI")
+        elif tgt is None or tgt.state != "lock":
+            self._block({"lost": "TARGET LOST"}.get(tgt.state if tgt else "", "NO LOCK"))
+        else:
+            x1, y1, x2, y2 = tgt.locked[1]
+            ex, h = (x1 + x2) / 2 - 0.5, y2 - y1
+            if self.h0 is None:
+                self.h0 = h
+            self.state, self.why = "follow", ""
+            yaw = 0.0 if abs(ex) < 0.03 else max(-1.0, min(1.0, ex * 2.5))
+            fwd = 0.0
+            if self.mode == "full" and self.h0:
+                err = (self.h0 - h) / self.h0           # >0: target got smaller = further away
+                fwd = 0.0 if abs(err) < 0.12 else max(-1.0, min(1.0, err * 1.5))
+                if h > 0.5 or abs(ex) > 0.25:           # too close, or not in front of us: no approach
+                    fwd = min(fwd, 0.0)
+            self.yaw, self.fwd = yaw, fwd
+        return self.command(s)
+
+    def command(self, s):
+        if s["proto"] == "MAVLink":
+            vx = self.fwd * self.speed
+            rate = self.yaw * self.yaw_rate
+            ms = int((time.monotonic() - self.boot) * 1000) & 0xFFFFFFFF
+            p = struct.pack("<I11fHBBB", ms, 0, 0, 0, vx, 0, 0, 0, 0, 0, 0, rate,
+                            0b0000010111000111, 1, 1, 8)          # velocity + yaw rate, MAV_FRAME_BODY_NED
+            return mav_frame(0, 84, p)
+        if s["proto"] == "MSP" and s["rc"] and len(s["rc"]) >= 4:
+            # stick up (>1500) = nose down = forward; yaw stick right (>1500) = turn right
+            want = [1500 + self.fwd * (self.PITCH_FWD_US if self.fwd > 0 else self.PITCH_BACK_US),
+                    1500 + self.yaw * self.YAW_US]
+            for i in range(2):
+                d = max(-self.SLEW_US, min(self.SLEW_US, want[i] - self.us[i]))
+                self.us[i] = int(self.us[i] + d)
+            ch = list(s["rc"][:16])
+            ch[1], ch[2] = self.us                              # Betaflight order: roll, pitch, yaw, throttle
+            payload = struct.pack(f"<{len(ch)}H", *ch)
+            return msp_frame(200, payload)                       # MSP_SET_RAW_RC
+        return None
 
 
 # ----------------------------------------------------------------------------- display
@@ -765,7 +880,7 @@ def draw_dets(img, dets, tgt=None):
         text(img, info, w // 2, 90, 0.55, RED if tgt.state == "lock" else YEL, "c")
 
 
-def compose(base, tm, dets, ai_fps, video_ok, cfg, tgt=None):
+def compose(base, tm, dets, ai_fps, video_ok, cfg, tgt=None, fol=None):
     img = base
     h, w = img.shape[:2]
     s = tm.snapshot()
@@ -834,6 +949,16 @@ def compose(base, tm, dets, ai_fps, video_ok, cfg, tgt=None):
     # message from FC
     if s["msg"] and now - s["msg_t"] < 6:
         text(img, s["msg"][:40], w // 2, h - 90, 0.55, YEL, "c")
+    if fol and fol.state != "off":
+        if fol.state == "follow":
+            lbl, col = f"FOLLOW  yaw {fol.yaw:+.2f}  fwd {fol.fwd:+.2f}", GREEN
+        else:
+            lbl, col = f"FOLLOW HOLD: {fol.why}", YEL
+        text(img, lbl, w // 2, 116, 0.6, col, "c")
+        if fol.state == "follow":       # arrow = where the drone is being steered
+            cx, cy = w // 2, h // 2
+            tip = (int(cx + fol.yaw * 60), int(cy - fol.fwd * 60))
+            cv2.arrowedLine(img, (cx, cy), tip, GREEN, 3, cv2.LINE_AA, tipLength=0.3)
     if not video_ok:
         text(img, "NO VIDEO", w // 2, h // 2 + 60, 0.9, RED, "c")
     return img
@@ -861,6 +986,12 @@ def main():
     ap.add_argument("--demo", action="store_true", help="fake video/telemetry/targets, no hardware needed")
     ap.add_argument("--shot", help="save one OSD frame to this PNG after --shot-at seconds and exit")
     ap.add_argument("--shot-at", type=float, default=3.0)
+    ap.add_argument("--follow", choices=["off", "yaw", "full"], default="off",
+                    help="auto-follow the locked target: yaw = only turn to it, full = turn + keep distance")
+    ap.add_argument("--follow-ch", type=int, default=9, help="RC channel of the FOLLOW switch (same switch as "
+                    "MSP OVERRIDE / GUIDED mode on the FC)")
+    ap.add_argument("--follow-speed", type=float, default=2.0, help="ArduPilot: max forward/back speed, m/s")
+    ap.add_argument("--follow-yaw", type=float, default=30, help="ArduPilot: max yaw rate, deg/s")
     ap.add_argument("--lock-ch", type=int, default=7, help="RC channel of the 3-pos target lock switch (0 = off)")
     ap.add_argument("--sel-ch", type=int, default=8, help="RC channel of the target selector pot (0 = nearest to centre)")
     a = ap.parse_args()
@@ -894,6 +1025,7 @@ def main():
             time.sleep(2)
 
     tgt = Targeter(a.lock_ch, a.sel_ch) if a.lock_ch else None
+    fol = Follower(a.follow, a.follow_ch, a.follow_speed, a.follow_yaw) if tgt and a.follow != "off" else None
     blank = np.full((H, W, 3), 40, np.uint8)
     period = 1 / a.fps
     nxt = time.monotonic()
@@ -906,7 +1038,12 @@ def main():
             dets = dets if ok else []
             if tgt:
                 tgt.update(tm.snapshot()["rc"], dets, seq)
-            out.show(compose(base, tm, dets, afps, ok, a, tgt))
+            if fol:
+                cmd = fol.update(tm, tgt, seq, ok)
+                if cmd:
+                    with tm.lock:
+                        tm.cmd, tm.cmd_t = cmd, time.monotonic()
+            out.show(compose(base, tm, dets, afps, ok, a, tgt, fol))
             nxt += period
             delay = nxt - time.monotonic()
             if delay > 0:
