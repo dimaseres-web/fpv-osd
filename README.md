@@ -164,17 +164,17 @@ It is **off by default** and is built so the pilot can always take over:
 | Safety layer | What it does |
 |---|---|
 | FOLLOW switch on the radio (`--follow-ch`) | the **same switch** turns on *MSP OVERRIDE* (Betaflight) or *GUIDED* (ArduPilot) in the FC. Switch down = the FC ignores the Pi completely, even if the Pi hangs |
-| Pilot keeps throttle and roll | Betaflight: only pitch and yaw are taken over (`msp_override_channels_mask = 6`) |
-| Hard limits | Betaflight: yaw ±120 µs, pitch +60/−40 µs around centre, slew-rate limited. ArduPilot: `--follow-speed` (2 m/s) and `--follow-yaw` (30°/s) |
+| Pilot keeps throttle and roll | Betaflight: only pitch and yaw are taken over (`msp_override_channels_mask = 10`) |
+| Hard limits | Betaflight: yaw ±120 µs, pitch +150/−100 µs around centre (`--follow-pitch`), slew-rate limited. ArduPilot: `--follow-speed` (2 m/s) and `--follow-yaw` (30°/s) |
 | Hold when in doubt | target LOST, no lock, AI stalled > 0.6 s, no video, telemetry older than 1 s, disarmed, RSSI < 30 %, ArduPilot not in GUIDED / not a copter → centred sticks / zero velocity, reason shown on the OSD (`FOLLOW HOLD: …`) |
 | No chasing | never moves closer if the target fills more than half of the frame or is off to the side |
-| Link loss | ArduPilot stops by itself if velocity commands stop for 3 s |
+| Link loss | ArduPilot stops by itself if velocity commands stop for 3 s; Betaflight returns the sticks to the pilot 300 ms after MSP commands stop |
 
-**Betaflight setup.** The firmware must include MSP override (Betaflight cloud build → *Custom defines* →
-`USE_MSP_OVERRIDE`). Then in the CLI:
+**Betaflight setup.** MSP override is part of the standard firmware (4.3+). Channel map must be the
+default `AETR1234` (ELRS/CRSF default). In the CLI — 10 = raw channels 2 (pitch) and 4 (yaw):
 
 ```
-set msp_override_channels_mask = 6
+set msp_override_channels_mask = 10
 save
 ```
 
@@ -214,7 +214,31 @@ Result of the last run (`--follow full`, person walking 1.5 m/s, straight → tu
 | AI stalls for 2 s | HOLD (`AI STALLED`) |
 | FOLLOW switch off | commands stop, ArduPilot stops the drone by itself (< 0.1 m/s) |
 
-The first version of the simulation found two real bugs that are now fixed: it kept steering on the
+#### Betaflight SITL (MSP override)
+
+`sim/bf_sitl_follow.py` runs the same scenario against **Betaflight SITL** (the real firmware, with the
+Betaflight SITL test harness flying a quad model). fpv_osd talks MSP to the FC on UART2 exactly as on the
+drone; MSP OVERRIDE is on the FOLLOW switch, `msp_override_channels_mask = 10`.
+
+```bash
+python3 sim/bf_sitl_follow.py --bf ~/betaflight        # Linux / WSL, Betaflight built with `make TARGET=SITL`
+```
+
+![Betaflight SITL follow](docs/bf_sitl_follow.png)
+
+| Check | Result |
+|---|---|
+| throttle touched by the override | never (stayed at the pilot's 1500 µs the whole flight) |
+| heading error / distance (15 m at lock) | median 9°, distance median 14.9 m (12–19 m) |
+| person hidden / AI stall | HOLD, pitch and yaw sticks centred |
+| **Pi goes silent** with FOLLOW on | the FC drops the override by itself (300 ms) — sticks back to the pilot |
+| FOLLOW switch off | sticks back to the pilot immediately |
+
+Betaflight's source showed a dangerous trap that the simulation now guards: `MSP_RC` reports channels as
+roll, pitch, **yaw, throttle**, while `MSP_SET_RAW_RC` takes the receiver order roll, pitch, **throttle,
+yaw**. Copying one into the other would have put the yaw command on the throttle.
+
+The first version of the ArduPilot simulation found two real bugs that are now fixed: it kept steering on the
 last box for 1.5 s after the person disappeared, and with a P-only distance loop it fell 14 m behind a
 walking person (now PI).
 

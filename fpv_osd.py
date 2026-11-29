@@ -236,7 +236,8 @@ class MspParser:
                 t.set(rc=list(struct.unpack_from(f"<{len(p) // 2}H", p)))
             elif cmd == 110 and len(p) >= 7:
                 vbat, mah, rssi, amp = struct.unpack_from("<BHHh", p)
-                t.set(volt=vbat / 10 if vbat else None, mah=mah, rssi=round(rssi * 100 / 1023),
+                # 0 = RSSI not configured on the FC: unknown, not "no signal"
+                t.set(volt=vbat / 10 if vbat else None, mah=mah, rssi=round(rssi * 100 / 1023) if rssi else None,
                       curr=amp / 100)
         except struct.error:
             pass
@@ -713,18 +714,20 @@ class Follower:
          MSP OVERRIDE (Betaflight) / GUIDED (ArduPilot), so flipping it down gives control back
          in the flight controller itself, even if this program hangs;
       3. only while the target is LOCKED, detections are fresh, telemetry is live and the drone armed;
-      4. Betaflight: only pitch + yaw are taken over (throttle and roll stay with the pilot),
+      4. Betaflight: only pitch + yaw are taken over (throttle and roll stay with the pilot; mask 10),
          the sticks are limited and slew-rate limited; any doubt -> centred sticks (level hover in ANGLE);
          ArduPilot: body-frame velocity + yaw rate in GUIDED, capped speed, zero when in doubt;
          if commands stop, ArduPilot stops by itself after 3 s;
       5. never moves closer when the target already fills the frame, never chases a LOST target.
     """
 
-    YAW_US, PITCH_FWD_US, PITCH_BACK_US = 120, 60, 40   # Betaflight stick limits around 1500
+    YAW_US = 120                                       # Betaflight yaw stick limit around 1500
     SLEW_US = 15                                       # max stick change per frame (25 fps)
 
-    def __init__(self, mode, follow_ch, speed, yaw_rate):
+    def __init__(self, mode, follow_ch, speed, yaw_rate, pitch_us=150):
         self.mode, self.ch, self.speed, self.yaw_rate = mode, follow_ch, speed, math.radians(yaw_rate)
+        # Betaflight pitch stick limits: forward = pitch_us, backward = 2/3 of it (gentler)
+        self.PITCH_FWD_US, self.PITCH_BACK_US = pitch_us, pitch_us * 2 // 3
         self.state, self.why = "off", ""
         self.h0 = None                 # target height at lock time = distance to keep
         self.yaw = self.fwd = 0.0      # current command, -1..1
@@ -808,9 +811,13 @@ class Follower:
             for i in range(2):
                 d = max(-self.SLEW_US, min(self.SLEW_US, want[i] - self.us[i]))
                 self.us[i] = int(self.us[i] + d)
-            ch = list(s["rc"][:16])
-            ch[1], ch[2] = self.us                              # Betaflight order: roll, pitch, yaw, throttle
-            payload = struct.pack(f"<{len(ch)}H", *ch)
+            # MSP_RC reports channels as roll, pitch, YAW, THROTTLE, aux...; MSP_SET_RAW_RC takes the raw
+            # receiver order (AETR: roll, pitch, THROTTLE, YAW). Mixing them up would put the yaw command
+            # on the throttle. With msp_override_channels_mask = 10 only raw channels 2 (pitch) and
+            # 4 (yaw) are taken from us; the others are sent for completeness only.
+            rc = list(s["rc"][:16])
+            raw = [rc[0], self.us[0], rc[3], self.us[1]] + rc[4:]
+            payload = struct.pack(f"<{len(raw)}H", *raw)
             return msp_frame(200, payload)                       # MSP_SET_RAW_RC
         return None
 
@@ -1094,6 +1101,8 @@ def main():
                     "MSP OVERRIDE / GUIDED mode on the FC)")
     ap.add_argument("--follow-speed", type=float, default=2.0, help="ArduPilot: max forward/back speed, m/s")
     ap.add_argument("--follow-yaw", type=float, default=30, help="ArduPilot: max yaw rate, deg/s")
+    ap.add_argument("--follow-pitch", type=int, default=150,
+                    help="Betaflight: max forward pitch stick, us from centre (150 = ~30%% stick)")
     ap.add_argument("--lock-ch", type=int, default=7, help="RC channel of the 3-pos target lock switch (0 = off)")
     ap.add_argument("--sel-ch", type=int, default=8, help="RC channel of the target selector pot (0 = nearest to centre)")
     ap.add_argument("--web", type=int, default=8080, help="settings web page port (0 = off)")
@@ -1130,7 +1139,7 @@ def main():
             time.sleep(2)
 
     tgt = Targeter(a.lock_ch, a.sel_ch) if a.lock_ch else None
-    fol = Follower(a.follow, a.follow_ch, a.follow_speed, a.follow_yaw) if tgt and a.follow != "off" else None
+    fol = Follower(a.follow, a.follow_ch, a.follow_speed, a.follow_yaw, a.follow_pitch) if tgt and a.follow != "off" else None
     web = None
     if a.web:
         def state():

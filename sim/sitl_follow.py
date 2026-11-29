@@ -21,7 +21,7 @@ import threading
 import time
 from pathlib import Path
 
-from pymavlink import mavutil
+
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fpv_osd as F  # noqa: E402
@@ -77,6 +77,7 @@ def main():
     ap.add_argument("--alt", type=float, default=8)
     ap.add_argument("--plot", default=str(Path(__file__).resolve().parents[1] / "docs" / "sitl_follow.png"))
     a = ap.parse_args()
+    from pymavlink import mavutil
 
     m = mavutil.mavlink_connection(a.conn, source_system=250)
     m.wait_heartbeat()
