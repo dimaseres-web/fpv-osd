@@ -94,13 +94,14 @@ python fpv_osd.py --demo --shot osd.png   # save one frame
 ```bash
 python3 fpv_osd.py                    # all defaults (auto video, auto protocol, /dev/fb0)
 python3 fpv_osd.py --fb window        # desktop window instead of the TV out (for testing on a PC)
-python3 fpv_osd.py --size 720x480     # NTSC
+python3 fpv_osd.py --std ntsc --size 720x480   # NTSC camera and TV out
 python3 fpv_osd.py --no-ai            # OSD only
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--video` | `auto` | `/dev/videoN`, or the first USB capture device |
+| `--std` | `pal` | grabber input standard: `pal` (720×576, 25 fps), `ntsc` or `auto` |
 | `--uart` / `--baud` | `/dev/serial0` / `0` | serial port; 0 = try common baud rates |
 | `--proto` | `auto` | `mavlink`, `msp` or auto-detect |
 | `--classes` | `person,car,truck,bus,motorcycle,bicycle` | which classes to show, empty = all |

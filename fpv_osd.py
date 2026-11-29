@@ -12,6 +12,7 @@ import glob
 import math
 import os
 import struct
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -347,9 +348,9 @@ def usb_video_devices():
 
 
 class Grabber(threading.Thread):
-    def __init__(self, source, stop):
+    def __init__(self, source, stop, std="pal"):
         super().__init__(daemon=True)
-        self.source, self.stop = source, stop
+        self.source, self.stop, self.std = source, stop, std
         self.frame, self.fid, self.ok = None, 0, False
         self.lock = threading.Lock()
 
@@ -369,7 +370,16 @@ class Grabber(threading.Thread):
                 time.sleep(2)
                 continue
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            print(f"video: {src}", flush=True)
+            if self.std != "auto":
+                # analog grabbers often start in NTSC: force the TV standard and its frame size
+                subprocess.run(["v4l2-ctl", "-d", src, f"--set-standard={self.std}"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                w, h, fps = (720, 576, 25) if self.std == "pal" else (720, 480, 30)
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+                cap.set(cv2.CAP_PROP_FPS, fps)
+            print(f"video: {src} {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x"
+                  f"{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} ({self.std})", flush=True)
             bad = 0
             while not self.stop.is_set():
                 got, fr = cap.read()
@@ -974,6 +984,8 @@ def main():
     ap.add_argument("--classes", default="person,car,truck,bus,motorcycle,bicycle",
                     help="comma list of classes to show, empty = all")
     ap.add_argument("--threads", type=int, default=3)
+    ap.add_argument("--std", choices=["pal", "ntsc", "auto"], default="pal",
+                    help="TV standard of the grabber input (output size is --size)")
     ap.add_argument("--uart", default="/dev/serial0")
     ap.add_argument("--baud", type=int, default=0, help="0 = try common rates")
     ap.add_argument("--proto", choices=["auto", "mavlink", "msp"], default="auto")
@@ -1004,7 +1016,7 @@ def main():
         grab.start()
     else:
         threading.Thread(target=telemetry_thread, args=(a.uart, a.baud, a.proto, tm, stop), daemon=True).start()
-        grab = Grabber(a.video, stop)
+        grab = Grabber(a.video, stop, a.std)
         grab.start()
         det = None
         if not a.no_ai:

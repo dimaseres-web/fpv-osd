@@ -25,7 +25,7 @@ sudo sed -i 's/ video=[^ ]*//g; s/$/ video=Composite-1:720x576@50ie video=HDMI-A
 sudo sed -i 's/ console=tty1//' $CMD
 
 sudo apt-get update
-sudo apt-get install -y python3-opencv python3-numpy python3-serial
+sudo apt-get install -y python3-opencv python3-numpy python3-serial v4l-utils
 pip3 install --break-system-packages --no-cache-dir onnxruntime
 
 sudo cp ~/fpv-osd/fpv-osd.service /etc/systemd/system/
