@@ -104,6 +104,10 @@ Open **http://&lt;zero-address&gt;:8080** from a phone or laptop on the same Wi-
 
 - live OSD picture (~8 fps) — see what the drone sees without goggles;
 - status: video source, AI fps, telemetry, battery, RSSI, GPS, target and follow state, switch positions;
+- **tap a detected object in the picture to lock it** (works without any radio switch), *Release* to drop it;
+- with `--follow-ch 0` a **FOLLOW** button replaces the radio switch: the page must re-confirm it every
+  second, so closing the page, switching tabs or losing Wi-Fi stops following within 2.5 s. ArduPilot still
+  has to be in GUIDED, and all the other hold rules apply;
 - every setting (camera, PAL/NTSC, AI classes and threshold, UART, lock/follow channels…) with a
   *Save & restart* button. Settings go to `config.json`; command-line options still override it.
 
@@ -130,17 +134,18 @@ python3 fpv_osd.py --no-ai            # OSD only
 |---|---|---|
 | `--video` | `auto` | `csi`, `/dev/videoN`, `rtsp://…`, a file; auto = USB device, else CSI camera |
 | `--std` | `pal` | grabber input standard: `pal` (720×576, 25 fps), `ntsc` or `auto` |
-| `--uart` / `--baud` | `/dev/serial0` / `0` | serial port; 0 = try common baud rates |
+| `--uart` / `--baud` | `/dev/serial0` / `0` | serial port (0 = try common baud rates), `socket://host:port`, or `udp://127.0.0.1:14560` to share a MAVLink bridge/router — then fpv-osd sends no heartbeat (it would hide a lost GCS from ArduPilot's failsafe) and asks only for the messages it needs |
 | `--proto` | `auto` | `mavlink`, `msp` or auto-detect |
 | `--classes` | `person,car,truck,bus,motorcycle,bicycle` | which classes to show, empty = all |
 | `--conf` | `0.4` | detection threshold |
 | `--cells` | `0` | battery cells (0 = auto from voltage) |
-| `--lock-ch` | `7` | RC channel of the 3-pos target lock switch (0 = off) |
+| `--lock-ch` | `7` | RC channel of the 3-pos target lock switch (0 = none, lock by tapping the web page) |
 | `--follow` | `off` | auto-follow: `yaw` (turn only) or `full` (turn + keep distance) |
-| `--follow-ch` | `9` | RC channel of the FOLLOW switch |
+| `--follow-ch` | `9` | RC channel of the FOLLOW switch (0 = FOLLOW button on the web page) |
 | `--sel-ch` | `8` | RC channel of a pot that picks the target left/right (0 = nearest to centre) |
 | `--no-horizon` | | hide the artificial horizon |
 | `--web` | `8080` | settings web page port, 0 = off |
+| `--fb` | `/dev/fb0` | `window`, or `none` = picture only on the web page (no TV out) |
 
 ### Target lock
 

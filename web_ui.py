@@ -65,19 +65,35 @@ table{width:100%;border-collapse:collapse}td{padding:3px 4px;vertical-align:top}
 label{display:block;margin:7px 0 2px}small{color:#888;display:block}
 input,select{width:100%;box-sizing:border-box;padding:6px;background:#0d0d0d;color:#eee;border:1px solid #333;border-radius:4px}
 input[type=checkbox]{width:auto}
+.bar{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}.bar small{flex:1}
+button.gray{background:#444}button.on{background:#c33}
 button{padding:9px 16px;border:0;border-radius:4px;background:#2a6;color:#fff;font-size:15px;cursor:pointer}
 .warn{color:#fc5}.ok{color:#6d6}.bad{color:#f66}
 </style></head><body>
 <header><h1>fpv-osd</h1><span id="hdr"></span></header>
-<main><div id="view"><img src="/stream.mjpg" alt="OSD"></div>
+<main><div id="view"><img id="cam" src="/stream.mjpg" alt="OSD" style="cursor:crosshair">
+<div class="bar"><small>Tap a detected object to lock it.</small>
+<button type=button id="rel" class=gray>Release</button>
+<button type=button id="fol" class=gray style="display:none">FOLLOW: off</button></div></div>
 <div id="side"><div class="card"><h2>Status</h2><table id="st"></table></div>
 <form id="f"></form></div></main>
 <script>
 const $=s=>document.querySelector(s);
 const rows=[["Video","video"],["AI","ai"],["Telemetry","link"],["Armed","armed"],["Mode","mode"],
  ["Battery","batt"],["RSSI","rssi"],["GPS","gps"],["Target","target"],["Follow","follow"],["Lock switch","lock_sw"],["Follow switch","follow_sw"]];
+let follow=false,st={};
+$('#cam').onclick=e=>{const r=e.target.getBoundingClientRect();
+ fetch('/target',{method:'POST',body:JSON.stringify({x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height})})};
+$('#rel').onclick=()=>{fetch('/release',{method:'POST',body:'{}'});setFollow(false)};
+function setFollow(on){follow=on;fetch('/follow',{method:'POST',body:JSON.stringify({on})});
+ $('#fol').textContent='FOLLOW: '+(on?'ON':'off');$('#fol').className=on?'on':'gray'}
+$('#fol').onclick=()=>{if(!follow&&!confirm('The drone will turn'+(st.follow_mode=='full'?' and move':'')+' to keep the locked target. '+
+ 'ArduPilot must be in GUIDED. Closing this page stops it within 2.5 s. Start?'))return;setFollow(!follow)};
+setInterval(()=>{if(follow)fetch('/follow',{method:'POST',body:'{"on":true}'})},1000);   // keep-alive
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&follow)setFollow(false)});
 async function status(){
- try{const s=await (await fetch('/status')).json();
+ try{const s=await (await fetch('/status')).json();st=s;
+  $('#fol').style.display=s.follow_web?'':'none';
   $('#st').innerHTML=rows.map(([n,k])=>`<tr><td>${n}</td><td>${s[k]??'—'}</td></tr>`).join('');
   $('#hdr').textContent=s.uptime;}catch(e){$('#hdr').innerHTML='<span class=bad>offline</span>';}
 }
@@ -104,9 +120,9 @@ status();form();setInterval(status,1000);
 
 
 class WebUI(threading.Thread):
-    def __init__(self, port, parser, args, state, sources):
+    def __init__(self, port, parser, args, state, sources, actions=None):
         super().__init__(daemon=True)
-        self.port, self.state, self.sources = port, state, sources
+        self.port, self.state, self.sources, self.actions = port, state, sources, actions or {}
         self.schema = schema(parser)
         self.values = {k: getattr(args, k) for k in self.schema}
         self.frame = None
@@ -170,6 +186,21 @@ class WebUI(threading.Thread):
                     self._send(404, "{}")
 
             def do_POST(self):
+                if self.path in ("/target", "/release", "/follow"):
+                    try:
+                        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                        if self.path == "/target":
+                            ui.actions["pick"](body["x"], body["y"])
+                        elif self.path == "/release":
+                            ui.actions["release"]()
+                        else:
+                            fn = ui.actions.get("follow")
+                            if not fn:
+                                return self._send(409, '{"error":"follow uses the radio switch"}')
+                            fn(bool(body.get("on")))
+                    except (ValueError, KeyError, TypeError):
+                        return self._send(400, '{"error":"bad request"}')
+                    return self._send(200, '{"ok":true}')
                 if self.path != "/config":
                     return self._send(404, "{}")
                 try:

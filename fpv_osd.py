@@ -165,12 +165,29 @@ class MavParser:
 
 
 def mav_frame(seq, msgid, payload):
-    extra = {0: 50, 66: 148, 84: 143}[msgid]
+    extra = {0: 50, 66: 148, 76: 152, 84: 143}[msgid]
     body = bytes([len(payload), seq & 0xFF, 255, 190, msgid]) + payload
     return b"\xFE" + body + struct.pack("<H", x25(body + bytes([extra])))
 
 
-def mav_requests(seq):
+# messages the OSD needs, at the rate in Hz (asked one by one, so a shared link's other streams
+# set by the ground station stay as they are)
+MAV_RATES = {0: 1, 1: 2, 24: 2, 30: 20, 33: 5, 65: 10, 74: 5}
+
+
+def mav_requests(seq, passive=False):
+    if passive:
+        # shared link (bridge to a ground station): no heartbeat of our own - it would hide a lost GCS
+        # from ArduPilot's GCS failsafe - and no REQUEST_DATA_STREAM that would change the GCS's rates
+        out = b""
+        for i, (mid, hz) in enumerate(MAV_RATES.items()):
+            p = struct.pack("<7fHBBB", float(mid), 1e6 / hz, 0, 0, 0, 0, 0, 511, 1, 1, 0)   # SET_MESSAGE_INTERVAL
+            out += mav_frame(seq + i, 76, p)
+        return out
+    return _mav_requests_gcs(seq)
+
+
+def _mav_requests_gcs(seq):
     hb = mav_frame(seq, 0, struct.pack("<IBBBBB", 0, 6, 8, 0, 0, 3))    # GCS heartbeat
     req = mav_frame(seq + 1, 66, struct.pack("<HBBBB", 10, 1, 1, 0, 1))  # all streams, 10 Hz
     return hb + req
@@ -247,6 +264,35 @@ class MspParser:
 MSP_POLL = [108, 105, 110, 105, 109, 105, 101, 105, 106, 105]
 
 
+class UdpPort:
+    """MAVLink over UDP with a serial-like read/write: udp://HOST:PORT listens on HOST:PORT and
+    answers to whoever sent the last packet (e.g. a MAVLink bridge / router on the same Pi)."""
+
+    def __init__(self, url, timeout=0.05):
+        import socket
+        host, port = url.split("://", 1)[1].rsplit(":", 1)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((host or "0.0.0.0", int(port)))
+        self.sock.settimeout(timeout)
+        self.peer = None
+
+    def read(self, n):
+        import socket
+        try:
+            data, self.peer = self.sock.recvfrom(4096)
+            return data
+        except socket.timeout:
+            return b""
+
+    def write(self, data):
+        if self.peer:
+            self.sock.sendto(data, self.peer)
+
+    def close(self):
+        self.sock.close()
+
+
 def telemetry_thread(port, baud, proto, tm, stop):
     try:
         import serial
@@ -263,16 +309,16 @@ def telemetry_thread(port, baud, proto, tm, stop):
             if stop.is_set():
                 return
             try:
-                ser = serial.serial_for_url(port, bd or 115200, timeout=0.05)
+                ser = UdpPort(port) if port.startswith("udp://") else serial.serial_for_url(port, bd or 115200, timeout=0.05)
             except Exception as e:  # noqa: BLE001
                 print(f"uart {port}: {e}", flush=True)
                 time.sleep(2)
                 break
             try:
-                found = detect(ser, proto, tm)
+                found = detect(ser, proto, tm, net and port.startswith("udp://"))
                 if found:
                     print(f"telemetry: {found} @ {bd}", flush=True)
-                    run_link(ser, found, tm, stop)
+                    run_link(ser, found, tm, stop, port.startswith("udp://"))
             except Exception as e:  # noqa: BLE001  (port busy / unplugged): retry, never kill the thread
                 print(f"uart error: {e}", flush=True)
                 found = None
@@ -283,10 +329,10 @@ def telemetry_thread(port, baud, proto, tm, stop):
                 break
 
 
-def detect(ser, proto, tm):
+def detect(ser, proto, tm, passive=False):
     if proto in ("auto", "mavlink"):
         mp = MavParser(tm)
-        ser.write(mav_requests(0))
+        ser.write(mav_requests(0, passive))
         end = time.monotonic() + 1.5
         while time.monotonic() < end:
             mp.feed(ser.read(256))
@@ -304,16 +350,16 @@ def detect(ser, proto, tm):
     return None
 
 
-def run_link(ser, kind, tm, stop):
+def run_link(ser, kind, tm, stop, passive=False):
     parser = MavParser(tm) if kind == "mavlink" else MspParser(tm)
     seq, nxt, k = 2, 0.0, 0
     while not stop.is_set():
         now = time.monotonic()
         if now >= nxt:
             if kind == "mavlink":
-                ser.write(mav_requests(seq))
-                seq += 2
-                nxt = now + 1.0
+                ser.write(mav_requests(seq, passive))
+                seq += 8
+                nxt = now + (10.0 if passive else 1.0)
             else:
                 ser.write(msp_req(MSP_POLL[k % len(MSP_POLL)]))
                 k += 1
@@ -412,8 +458,8 @@ class Grabber(threading.Thread):
         stream = "://" in src
         is_file = not stream and not src.startswith("/dev/video")
         if stream:
-            # low latency: no buffering, UDP for RTSP unless the URL says otherwise
-            os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;udp|fflags;nobuffer|flags;low_delay")
+            # low latency: no buffering; RTSP over TCP (works with go2rtc / MediaMTX and through NAT)
+            os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay")
             cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
         elif is_file:
             cap = cv2.VideoCapture(src)
@@ -642,6 +688,16 @@ class Targeter:
         self.seen = 0.0
         self.seq = -1
         self.prev = "off"
+        self.web = False           # locked from the web page (no radio switch needed)
+        self.pick_req = None       # (x, y) 0..1 tapped on the web page, handled on the next update
+        self.release_req = False
+
+    def pick(self, x, y):
+        """Web page: lock the detection at / nearest to this point of the picture."""
+        self.pick_req = (min(max(float(x), 0.0), 1.0), min(max(float(y), 0.0), 1.0))
+
+    def release(self):
+        self.release_req = True
 
     @staticmethod
     def _ch(rc, n):
@@ -651,6 +707,26 @@ class Targeter:
         now = time.monotonic()
         sw = self._ch(rc, self.lock_ch)
         mode = "off" if sw is None or sw < 1300 else ("select" if sw < 1700 else "lock")
+        if mode != "off":
+            self.web = False                             # the radio switch always wins
+        if self.release_req:
+            self.release_req, self.web = False, False
+            if mode == "lock":
+                self.locked = None
+        elif mode == "off" and self.web:
+            mode = "lock"
+        if self.pick_req is not None:
+            x, y = self.pick_req
+            self.pick_req = None
+
+            def miss(d):                                 # 0 inside the box, else distance to its centre
+                x1, y1, x2, y2 = d[2]
+                return 0.0 if x1 <= x <= x2 and y1 <= y <= y2 else math.hypot(_center(d[2])[0] - x, _center(d[2])[1] - y)
+            hit = min(dets, key=miss) if dets else None
+            if hit and miss(hit) < 0.15:
+                self.locked, self.seen = (hit[0], hit[2]), now
+                self.web = self.web or mode == "off"
+                mode, self.prev = "lock", "lock"         # take this one, don't re-pick the candidate
         sel = self._ch(rc, self.sel_ch)
         sel_x = min(max((sel - 1000) / 1000, 0.0), 1.0) if sel is not None else 0.5
 
@@ -735,6 +811,11 @@ class Follower:
         self.us = [1500, 1500]         # Betaflight pitch, yaw sticks (slew-limited)
         self.boot = time.monotonic()
         self.i_fwd, self.t_prev = 0.0, time.monotonic()
+        self.web_until = 0.0
+
+    def web_follow(self, on):
+        """Web FOLLOW button (only when --follow-ch 0); the page repeats it every second."""
+        self.web_until = time.monotonic() + 2.5 if on else 0.0
 
     def _block(self, why):
         self.state, self.why = "hold", why
@@ -746,8 +827,11 @@ class Follower:
         if seq != self.last_seq:
             self.last_seq, self.seq_t = seq, now
         s = tm.snapshot()
-        sw = Targeter._ch(s["rc"], self.ch)
-        if self.mode == "off" or sw is None or sw < 1700:
+        if self.ch:
+            on = (Targeter._ch(s["rc"], self.ch) or 0) >= 1700
+        else:                                            # no switch: the web page's FOLLOW button, which
+            on = now < self.web_until                    # must keep re-confirming (closed page -> stop)
+        if self.mode == "off" or not on:
             self.state, self.why, self.h0, self.i_fwd = "off", "", None, 0.0
             self.yaw = self.fwd = 0.0
             self.us = [1500, 1500]
@@ -823,6 +907,13 @@ class Follower:
 
 
 # ----------------------------------------------------------------------------- display
+
+class NullOut:
+    """No local display: picture only on the web page (--fb none), paced like a real output."""
+
+    def show(self, img):
+        pass
+
 
 class ShotOut:
     """Saves one composed frame to a PNG after `at` seconds, then stops the program."""
@@ -1083,10 +1174,10 @@ def main():
     ap.add_argument("--threads", type=int, default=3, help="CPU threads for the AI (Zero 2 W has 4)")
     ap.add_argument("--std", choices=["pal", "ntsc", "auto"], default="pal",
                     help="TV standard of the grabber input (output size is --size)")
-    ap.add_argument("--uart", default="/dev/serial0", help="FC serial port, or socket://host:port (SITL)")
+    ap.add_argument("--uart", default="/dev/serial0", help="FC serial port, socket://host:port (SITL) or udp://127.0.0.1:14560 (MAVLink bridge)")
     ap.add_argument("--baud", type=int, default=0, help="0 = try common rates")
     ap.add_argument("--proto", choices=["auto", "mavlink", "msp"], default="auto")
-    ap.add_argument("--fb", default="/dev/fb0", help="framebuffer, or 'window' for a desktop window")
+    ap.add_argument("--fb", default="/dev/fb0", help="framebuffer, 'window' for a desktop window, or 'none' (web page only)")
     ap.add_argument("--size", default="720x576", help="OSD canvas size (PAL 720x576, NTSC 720x480)")
     ap.add_argument("--fps", type=float, default=25, help="OSD frame rate")
     ap.add_argument("--cells", type=int, default=0, help="battery cells for voltage warning colour (0 = off)")
@@ -1098,12 +1189,12 @@ def main():
     ap.add_argument("--follow", choices=["off", "yaw", "full"], default="off",
                     help="auto-follow the locked target: yaw = only turn to it, full = turn + keep distance")
     ap.add_argument("--follow-ch", type=int, default=9, help="RC channel of the FOLLOW switch (same switch as "
-                    "MSP OVERRIDE / GUIDED mode on the FC)")
+                    "MSP OVERRIDE / GUIDED mode on the FC); 0 = FOLLOW button on the web page")
     ap.add_argument("--follow-speed", type=float, default=2.0, help="ArduPilot: max forward/back speed, m/s")
     ap.add_argument("--follow-yaw", type=float, default=30, help="ArduPilot: max yaw rate, deg/s")
     ap.add_argument("--follow-pitch", type=int, default=150,
                     help="Betaflight: max forward pitch stick, us from centre (150 = ~30%% stick)")
-    ap.add_argument("--lock-ch", type=int, default=7, help="RC channel of the 3-pos target lock switch (0 = off)")
+    ap.add_argument("--lock-ch", type=int, default=7, help="RC channel of the 3-pos target lock switch (0 = none: lock by tapping the web page)")
     ap.add_argument("--sel-ch", type=int, default=8, help="RC channel of the target selector pot (0 = nearest to centre)")
     ap.add_argument("--web", type=int, default=8080, help="settings web page port (0 = off)")
     from web_ui import WebUI, load_config
@@ -1130,6 +1221,8 @@ def main():
     while out is None:
         if a.shot:
             out = ShotOut(a.shot, a.shot_at)
+        elif a.fb == "none":
+            out = NullOut()
         elif a.fb == "window":
             out = WindowOut()
         elif os.path.exists(a.fb):
@@ -1138,7 +1231,7 @@ def main():
             print(f"waiting for {a.fb}", flush=True)
             time.sleep(2)
 
-    tgt = Targeter(a.lock_ch, a.sel_ch) if a.lock_ch else None
+    tgt = Targeter(a.lock_ch, a.sel_ch)       # lock_ch 0: no switch, lock from the web page only
     fol = Follower(a.follow, a.follow_ch, a.follow_speed, a.follow_yaw, a.follow_pitch) if tgt and a.follow != "off" else None
     web = None
     if a.web:
@@ -1154,14 +1247,18 @@ def main():
                 "batt": f"{s['volt']:.1f} V" if s["volt"] else None,
                 "rssi": f"{s['rssi']}%" if s["rssi"] is not None else None,
                 "gps": f"{s['sats']} sats" if s["sats"] is not None else None,
-                "target": tgt.state if tgt else "off",
+                "target": (f"{tgt.state} {tgt.locked[0]}" if tgt.locked and tgt.state in ("lock", "lost")
+                           else tgt.state) + (" (web)" if tgt.web else ""),
+                "follow_web": bool(fol and not a.follow_ch), "follow_mode": a.follow,
                 "follow": (f"{fol.state} {fol.why}" if fol else "off"),
                 "lock_sw": ch(a.lock_ch), "follow_sw": ch(a.follow_ch)}
 
         def sources():
             src = ["auto", "csi"] + usb_video_devices()
             return src + ["rtsp://192.168.1.10:554/stream"]
-        web = WebUI(a.web, ap, a, state, sources)
+        actions = {"pick": tgt.pick, "release": tgt.release,
+                   "follow": (fol.web_follow if fol and not a.follow_ch else None)}
+        web = WebUI(a.web, ap, a, state, sources, actions)
         web.start()
         print(f"web: http://<this-address>:{a.web}", flush=True)
     blank = np.full((H, W, 3), 40, np.uint8)
