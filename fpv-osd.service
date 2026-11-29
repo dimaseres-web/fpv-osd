@@ -1,0 +1,15 @@
+[Unit]
+Description=FPV OSD: grabber video + AI detection + FC telemetry -> composite TV out
+After=multi-user.target
+
+[Service]
+User=dima
+SupplementaryGroups=video dialout
+WorkingDirectory=/home/dima/fpv-osd
+ExecStart=/usr/bin/python3 /home/dima/fpv-osd/fpv_osd.py --cells 0
+Restart=always
+RestartSec=2
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

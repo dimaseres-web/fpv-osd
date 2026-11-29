@@ -1,0 +1,122 @@
+# fpv-osd — AI detection + OSD on a Raspberry Pi Zero 2 W
+
+Turns a Raspberry Pi Zero 2 W into an onboard video computer for an FPV drone:
+
+- **Analog video in** from any USB capture card (UVC grabber).
+- **AI object detection** (YOLO26n, ONNX Runtime, ~5 fps on the Zero 2 W): people, cars, trucks, bikes.
+- **Full OSD** drawn over the picture: artificial horizon, heading tape, speed, altitude, climb,
+  battery (cell count auto-detected), RSSI, GPS sats, home distance and arrow, flight mode, armed timer,
+  messages from the flight controller.
+- **Target lock from the radio:** a 3-position switch selects the target and locks it; the box follows it
+  between detections, and the offset from screen centre is shown (ready for a follow/steer mode).
+- **Composite PAL/NTSC out** from the Zero's TV pads to a VTX or a monitor.
+- **Telemetry over UART** from the flight controller, auto-detected:
+  **MAVLink** (ArduPilot, PX4, INAV) or **MSP** (Betaflight), common baud rates tried automatically.
+- **Power-pull safe:** designed to run with the read-only overlay file system, so you can just cut power.
+
+```
+camera ─► USB grabber ─► Zero 2 W ─► composite ─► VTX ─► goggles
+                           ▲
+           FC UART (MSP / MAVLink: attitude, GPS, battery, RC channels)
+```
+
+## Hardware
+
+| Part | Notes |
+|---|---|
+| Raspberry Pi Zero 2 W | Raspberry Pi OS (Bookworm/Trixie), 64-bit |
+| USB video grabber (UVC) | must enumerate as `/dev/videoN`. **One device per USB port** — for grabber + Ethernet use a USB hub |
+| Flight controller | any free UART |
+| VTX / monitor | composite input |
+
+### Wiring
+
+| Zero 2 W | Connect to |
+|---|---|
+| GPIO14 (TX, pin 8) | FC UART **RX** |
+| GPIO15 (RX, pin 10) | FC UART **TX** |
+| GND (pin 6) | FC GND |
+| TV pad (test point near the HDMI) + GND | VTX video in |
+| 5 V (pin 2/4) | 5 V BEC, at least 2 A |
+
+**Betaflight:** in Ports, enable *MSP* on that UART at 115200.
+**ArduPilot:** `SERIALx_PROTOCOL = 2` (MAVLink2), `SERIALx_BAUD = 115` (115200).
+
+## Install
+
+```bash
+git clone https://github.com/<you>/fpv-osd ~/fpv-osd
+cd ~/fpv-osd
+# put the model next to the script (see "Model" below), then:
+bash setup_pi.sh      # UART, composite out, packages, service
+sudo reboot
+```
+
+`setup_pi.sh` disables the serial console and Bluetooth (so the full UART is on GPIO14/15), switches the
+video output to composite PAL, installs OpenCV / NumPy / pySerial and ONNX Runtime and enables the
+`fpv-osd` systemd service.
+If `pip install onnxruntime` hangs on the Zero (low RAM), download the aarch64 wheel on a PC, put it into
+`~/fpv-osd/wheels/` and run `bash setup_pi2.sh` instead — it unpacks the wheel directly.
+
+Optional: `bash wifi_robust.sh` (Wi-Fi power save off + reconnect watchdog), and turn on the read-only
+overlay with `sudo raspi-config nonint do_overlayfs 0` so power can be cut at any time.
+
+## Model
+
+The detector expects an end-to-end YOLO26 ONNX model with a 320×320 input:
+
+```bash
+pip install ultralytics
+yolo export model=yolo26n.pt format=onnx imgsz=320 int8=True
+mv yolo26n.onnx yolo26n-320-int8.onnx
+```
+
+and a `yolo26n-320.names.txt` file with one class name per line (COCO order).
+
+## Usage
+
+```bash
+python3 fpv_osd.py                    # all defaults (auto video, auto protocol, /dev/fb0)
+python3 fpv_osd.py --fb window        # desktop window instead of the TV out (for testing on a PC)
+python3 fpv_osd.py --size 720x480     # NTSC
+python3 fpv_osd.py --no-ai            # OSD only
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--video` | `auto` | `/dev/videoN`, or the first USB capture device |
+| `--uart` / `--baud` | `/dev/serial0` / `0` | serial port; 0 = try common baud rates |
+| `--proto` | `auto` | `mavlink`, `msp` or auto-detect |
+| `--classes` | `person,car,truck,bus,motorcycle,bicycle` | which classes to show, empty = all |
+| `--conf` | `0.4` | detection threshold |
+| `--cells` | `0` | battery cells (0 = auto from voltage) |
+| `--lock-ch` | `7` | RC channel of the 3-pos target lock switch (0 = off) |
+| `--sel-ch` | `8` | RC channel of a pot that picks the target left/right (0 = nearest to centre) |
+| `--no-horizon` | | hide the artificial horizon |
+
+### Target lock
+
+Assign a 3-position switch on the radio to the `--lock-ch` channel:
+
+| Switch | OSD |
+|---|---|
+| low | off |
+| middle | **SELECT** — yellow frame on the candidate (nearest to centre, or moved with the `--sel-ch` pot) |
+| high | **LOCK** — red frame follows the target, line from the centre, `dx/dy` offset shown; **LOST** if not seen for 1.5 s |
+
+RC channels are read from the FC (MSP_RC on Betaflight, RC_CHANNELS on MAVLink), so nothing extra
+needs wiring.
+
+## Troubleshooting
+
+| Symptom | Cause |
+|---|---|
+| `NO TELEMETRY` | TX/RX swapped, MSP/MAVLink not enabled on that FC UART, or a login console still on the UART |
+| `NO VIDEO` | grabber not detected — check `dmesg` for `error -71` (USB wiring / two devices on one port) |
+| text over the picture | console on tty1 — `sudo systemctl mask getty@tty1` |
+
+Debug tools: `uart_sniff.py` (raw UART check at several bauds), `tm_debug.py` (prints parsed telemetry).
+
+## License
+
+MIT — see [LICENSE](LICENSE). The YOLO model is not included; Ultralytics models are AGPL-3.0.
