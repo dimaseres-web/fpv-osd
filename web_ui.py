@@ -17,9 +17,10 @@ CONFIG = Path(__file__).resolve().parent / "config.json"
 
 # options the page may change (argparse dest names); everything else stays command-line only
 EDITABLE = ["video", "std", "conf", "classes", "threads", "no_ai", "uart", "baud", "proto", "size", "fps",
-            "cells", "horizon", "lock_ch", "sel_ch", "follow", "follow_ch", "follow_speed", "follow_yaw", "follow_pitch"]
+            "cells", "horizon", "stream", "stream_kbps", "lock_ch", "sel_ch", "follow", "follow_ch", "follow_speed", "follow_yaw", "follow_pitch"]
 
 GROUPS = [("Camera", ["video", "std", "size", "fps"]),
+          ("Video out (Mission Planner / QGC)", ["stream", "stream_kbps"]),
           ("AI detection", ["no_ai", "conf", "classes", "threads"]),
           ("Flight controller", ["uart", "baud", "proto", "cells", "horizon"]),
           ("Target lock & follow", ["lock_ch", "sel_ch", "follow", "follow_ch", "follow_speed", "follow_yaw", "follow_pitch"])]

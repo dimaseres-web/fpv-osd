@@ -113,6 +113,26 @@ Open **http://&lt;zero-address&gt;:8080** from a phone or laptop on the same Wi-
 
 Turn it off with `--web 0`.
 
+## Video to Mission Planner / QGroundControl
+
+`--stream udp://<laptop-ip>:5600` sends the OSD picture (camera + OSD + AI boxes + lock) as H.264 RTP
+using the Pi's hardware encoder. Mission Planner shows it in the HUD with its default video source
+(right-click the HUD → *Video* → *Set GStreamer Source*, UDP 5600):
+
+```
+udpsrc port=5600 caps=application/x-rtp ! rtph264depay ! avdec_h264 ! videoconvert ! video/x-raw,format=BGRA ! appsink name=outsink
+```
+
+QGroundControl: *Application Settings → Video → UDP h.264 Video Stream*, port 5600.
+
+The encoder needs RAM: it refuses to start with less than 150 MB free and stops below 60 MB. On a Zero
+that already streams its camera (go2rtc / MediaMTX) leave `--stream` off and point Mission Planner at the
+existing camera stream instead:
+
+```
+rtspsrc location=rtsp://<pi>:8554/cam latency=0 ! rtph264depay ! avdec_h264 ! videoconvert ! video/x-raw,format=BGRA ! appsink name=outsink
+```
+
 ## Try it on a PC (no hardware)
 
 ```bash
@@ -144,6 +164,7 @@ python3 fpv_osd.py --no-ai            # OSD only
 | `--follow-ch` | `9` | RC channel of the FOLLOW switch (0 = FOLLOW button on the web page) |
 | `--sel-ch` | `8` | RC channel of a pot that picks the target left/right (0 = nearest to centre) |
 | `--no-horizon` | | hide the artificial horizon |
+| `--stream` | | `udp://host:5600`: OSD picture as H.264 RTP for Mission Planner / QGC |
 | `--web` | `8080` | settings web page port, 0 = off |
 | `--fb` | `/dev/fb0` | `window`, or `none` = picture only on the web page (no TV out) |
 

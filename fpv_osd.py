@@ -908,6 +908,72 @@ class Follower:
 
 # ----------------------------------------------------------------------------- display
 
+class Streamer(threading.Thread):
+    """Sends the composed picture (video + OSD + AI boxes) as H.264 over RTP/UDP, e.g. to
+    Mission Planner / QGroundControl on port 5600. Uses the Pi's hardware encoder through ffmpeg;
+    frames are dropped, never queued, if the encoder falls behind."""
+
+    def __init__(self, url, size, fps, kbps, stop):
+        super().__init__(daemon=True)
+        self.url, (self.w, self.h), self.fps, self.kbps, self.stop = url, size, fps, kbps, stop
+        self.frame, self.new = None, threading.Event()
+
+    def push(self, img):
+        self.frame = img
+        self.new.set()
+
+    def _ffmpeg(self, codec):
+        dest = self.url if self.url.startswith("rtp://") else "rtp://" + self.url.split("://", 1)[-1]
+        return subprocess.Popen(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
+             "-s", f"{self.w}x{self.h}", "-r", str(self.fps), "-i", "-", "-pix_fmt", "yuv420p",
+             "-c:v", codec, "-b:v", f"{self.kbps}k", "-g", str(int(self.fps)),
+             *(["-preset", "ultrafast", "-tune", "zerolatency"] if codec == "libx264" else []),
+             "-f", "rtp", "-payload_type", "96", dest],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+
+    @staticmethod
+    def mem_free_mb():
+        try:
+            for ln in open("/proc/meminfo"):
+                if ln.startswith("MemAvailable:"):
+                    return int(ln.split()[1]) // 1024
+        except OSError:
+            pass
+        return 10 ** 6
+
+    def run(self):
+        codecs = ["h264_v4l2m2m", "libx264"]
+        # a 512 MB Zero that already streams the camera can run out of RAM and hang (seen on a real
+        # drone): never start the encoder short of memory, and stop it if memory runs low
+        if self.mem_free_mb() < 150:
+            print(f"stream: OFF, only {self.mem_free_mb()} MB RAM free (need 150)", flush=True)
+            return
+        while not self.stop.is_set():
+            proc = self._ffmpeg(codecs[0])
+            print(f"stream: {self.url} ({codecs[0]}, {self.kbps} kbit/s)", flush=True)
+            t0 = time.monotonic()
+            try:
+                while not self.stop.is_set() and proc.poll() is None:
+                    if not self.new.wait(1.0):
+                        continue
+                    self.new.clear()
+                    img = self.frame
+                    if img.shape[1] != self.w or img.shape[0] != self.h:
+                        img = cv2.resize(img, (self.w, self.h))
+                    proc.stdin.write(img.tobytes())
+                    if self.mem_free_mb() < 60:
+                        print("stream: stopped, RAM below 60 MB", flush=True)
+                        proc.kill()
+                        return
+            except (BrokenPipeError, OSError):
+                pass
+            proc.kill()
+            if time.monotonic() - t0 < 5 and len(codecs) > 1:   # died at once: no hardware encoder here
+                codecs.pop(0)
+            time.sleep(2)
+
+
 class NullOut:
     """No local display: picture only on the web page (--fb none), paced like a real output."""
 
@@ -1196,6 +1262,9 @@ def main():
                     help="Betaflight: max forward pitch stick, us from centre (150 = ~30%% stick)")
     ap.add_argument("--lock-ch", type=int, default=7, help="RC channel of the 3-pos target lock switch (0 = none: lock by tapping the web page)")
     ap.add_argument("--sel-ch", type=int, default=8, help="RC channel of the target selector pot (0 = nearest to centre)")
+    ap.add_argument("--stream", default="", help="send the OSD picture as H.264 RTP, e.g. udp://192.168.137.1:5600 "
+                    "(Mission Planner / QGC video); empty = off")
+    ap.add_argument("--stream-kbps", type=int, default=1200, help="stream bitrate, kbit/s")
     ap.add_argument("--web", type=int, default=8080, help="settings web page port (0 = off)")
     from web_ui import WebUI, load_config
     ap.set_defaults(**load_config())          # config.json from the web page; command-line options win
@@ -1231,6 +1300,10 @@ def main():
             print(f"waiting for {a.fb}", flush=True)
             time.sleep(2)
 
+    streamer = None
+    if a.stream:
+        streamer = Streamer(a.stream, (W, H), a.fps, a.stream_kbps, stop)
+        streamer.start()
     tgt = Targeter(a.lock_ch, a.sel_ch)       # lock_ch 0: no switch, lock from the web page only
     fol = Follower(a.follow, a.follow_ch, a.follow_speed, a.follow_yaw, a.follow_pitch) if tgt and a.follow != "off" else None
     web = None
@@ -1281,6 +1354,8 @@ def main():
             img = compose(base, tm, dets, afps, ok, a, tgt, fol)
             if web:
                 web.set_frame(img)
+            if streamer:
+                streamer.push(img)
             out.show(img)
             nxt += period
             delay = nxt - time.monotonic()
