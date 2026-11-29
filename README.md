@@ -1,5 +1,13 @@
 # fpv-osd — AI detection + OSD on a Raspberry Pi Zero 2 W
 
+> 🇺🇦 Бортовий комп'ютер для FPV-дрона на Raspberry Pi Zero 2 W: ІІ-детекція людей і техніки,
+> повний OSD з телеметрією польотника (Betaflight MSP / ArduPilot MAVLink), захоплення цілі
+> тумблером з пульта, вихід на аналоговий відеопередавач. Спробувати без заліза: `python fpv_osd.py --demo --fb window`.
+
+| Select | Lock | OSD |
+|---|---|---|
+| ![select](docs/osd-select.png) | ![lock](docs/osd-lock.png) | ![osd](docs/osd-off.png) |
+
 Turns a Raspberry Pi Zero 2 W into an onboard video computer for an FPV drone:
 
 - **Analog video in** from any USB capture card (UVC grabber).
@@ -72,6 +80,14 @@ mv yolo26n.onnx yolo26n-320-int8.onnx
 ```
 
 and a `yolo26n-320.names.txt` file with one class name per line (COCO order).
+
+## Try it on a PC (no hardware)
+
+```bash
+pip install -r requirements.txt
+python fpv_osd.py --demo --fb window      # fake video, telemetry and targets; lock switch cycles by itself
+python fpv_osd.py --demo --shot osd.png   # save one frame
+```
 
 ## Usage
 

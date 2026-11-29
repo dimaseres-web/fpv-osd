@@ -438,6 +438,76 @@ class Detector(threading.Thread):
             return list(self.dets), self.fps, self.seq
 
 
+# ----------------------------------------------------------------------------- demo
+
+class Demo(threading.Thread):
+    """Fake video, telemetry, detections and radio switch, to try the OSD on a PC without hardware.
+
+    Plays the part of the Grabber (latest/ok) and the Detector (get); fills Telemetry like a FC would.
+    The lock switch cycles off -> select -> lock every few seconds so the target lock can be seen.
+    """
+
+    def __init__(self, tm, stop, size=(720, 576)):
+        super().__init__(daemon=True)
+        self.tm, self.stop, (self.w, self.h) = tm, stop, size
+        self.frame, self.fid, self.ok, self.fps, self.seq = None, 0, True, 5.0, 0
+        self.dets = []
+        self.lock = threading.Lock()
+        self.t0 = time.monotonic()
+
+    def _targets(self, t):
+        return [("person", 0.86, [0.42 + 0.12 * math.sin(t * 0.4), 0.45, 0.48 + 0.12 * math.sin(t * 0.4), 0.72]),
+                ("car", 0.74, [0.08 + 0.05 * math.sin(t * 0.25), 0.58, 0.30 + 0.05 * math.sin(t * 0.25), 0.76]),
+                ("truck", 0.61, [0.70, 0.52 + 0.02 * math.sin(t), 0.92, 0.74 + 0.02 * math.sin(t)])]
+
+    def _scene(self, t, roll, pitch):
+        w, h = self.w, self.h
+        img = np.empty((h, w, 3), np.uint8)
+        y = np.arange(h)[:, None]
+        x = np.arange(w)[None, :]
+        horizon = h / 2 + pitch * 6 + (x - w / 2) * math.tan(math.radians(-roll))
+        sky = y < horizon
+        img[:] = (60, 110, 60)
+        img[np.broadcast_to(sky, (h, w))] = (200, 160, 110)
+        img = cv2.GaussianBlur(img, (9, 9), 0)
+        noise = np.random.randint(0, 18, (h, w, 1), np.uint8)
+        img = cv2.add(img, np.broadcast_to(noise, img.shape).copy())
+        for name, _, (x1, y1, x2, y2) in self.dets:
+            col = (40, 40, 40) if name == "person" else ((30, 30, 150) if name == "car" else (120, 120, 120))
+            cv2.rectangle(img, (int(x1 * w), int(y1 * h)), (int(x2 * w), int(y2 * h)), col, -1)
+        return img
+
+    def run(self):
+        lat0, lon0 = 50.4501, 30.5234
+        while not self.stop.is_set():
+            t = time.monotonic() - self.t0
+            roll, pitch = 18 * math.sin(t * 0.5), 6 * math.sin(t * 0.3)
+            phase = int(t / 4) % 4                     # off, select, lock, lock
+            sw = (1000, 1500, 2000, 2000)[phase]
+            d = 120 + 60 * t
+            self.tm.set(proto="DEMO", roll=roll, pitch=pitch, yaw=(t * 8) % 360, heading=(t * 8) % 360,
+                        volt=max(16.8 - t * 0.01, 14.0), curr=18 + 6 * math.sin(t), mah=int(t * 6),
+                        alt=42 + 5 * math.sin(t * 0.2), climb=math.cos(t * 0.2), gspeed=12.5,
+                        sats=14, fix=3, rssi=92, mode="ANGLE", armed=True,
+                        lat=lat0 + d / 111320 * math.cos(t * 0.05), lon=lon0 + d / 71500 * math.sin(t * 0.05),
+                        rc=[1500, 1500, 1200, 1500, 1000, 1000, sw, 1500])
+            if self.tm.home is None:
+                self.tm.home = (lat0, lon0)
+            with self.lock:
+                self.dets = self._targets(t)
+                self.seq += 1
+                self.frame, self.fid = self._scene(t, roll, pitch), self.fid + 1
+            time.sleep(0.04)
+
+    def latest(self):
+        with self.lock:
+            return self.frame, self.fid
+
+    def get(self):
+        with self.lock:
+            return list(self.dets), self.fps, self.seq
+
+
 # ----------------------------------------------------------------------------- target lock
 
 def _center(box):
@@ -532,6 +602,19 @@ class Targeter:
 
 
 # ----------------------------------------------------------------------------- display
+
+class ShotOut:
+    """Saves one composed frame to a PNG after `at` seconds, then stops the program."""
+
+    def __init__(self, path, at):
+        self.path, self.t = path, time.monotonic() + at
+
+    def show(self, img):
+        if time.monotonic() >= self.t:
+            cv2.imwrite(self.path, img)
+            print(f"saved {self.path}", flush=True)
+            raise KeyboardInterrupt
+
 
 class Framebuffer:
     def __init__(self, dev):
@@ -775,6 +858,9 @@ def main():
     ap.add_argument("--cells", type=int, default=0, help="battery cells for voltage warning colour (0 = off)")
     ap.add_argument("--no-horizon", dest="horizon", action="store_false")
     ap.add_argument("--no-ai", action="store_true")
+    ap.add_argument("--demo", action="store_true", help="fake video/telemetry/targets, no hardware needed")
+    ap.add_argument("--shot", help="save one OSD frame to this PNG after --shot-at seconds and exit")
+    ap.add_argument("--shot-at", type=float, default=3.0)
     ap.add_argument("--lock-ch", type=int, default=7, help="RC channel of the 3-pos target lock switch (0 = off)")
     ap.add_argument("--sel-ch", type=int, default=8, help="RC channel of the target selector pot (0 = nearest to centre)")
     a = ap.parse_args()
@@ -782,18 +868,24 @@ def main():
     W, H = map(int, a.size.lower().split("x"))
     stop = threading.Event()
     tm = Telemetry()
-    threading.Thread(target=telemetry_thread, args=(a.uart, a.baud, a.proto, tm, stop), daemon=True).start()
-    grab = Grabber(a.video, stop)
-    grab.start()
-    det = None
-    if not a.no_ai:
-        classes = {c for c in a.classes.split(",") if c}
-        det = Detector(a.model, a.conf, classes, a.threads, grab, stop)
-        det.start()
+    if a.demo:
+        grab = det = Demo(tm, stop, (W, H))
+        grab.start()
+    else:
+        threading.Thread(target=telemetry_thread, args=(a.uart, a.baud, a.proto, tm, stop), daemon=True).start()
+        grab = Grabber(a.video, stop)
+        grab.start()
+        det = None
+        if not a.no_ai:
+            classes = {c for c in a.classes.split(",") if c}
+            det = Detector(a.model, a.conf, classes, a.threads, grab, stop)
+            det.start()
 
     out = None
     while out is None:
-        if a.fb == "window":
+        if a.shot:
+            out = ShotOut(a.shot, a.shot_at)
+        elif a.fb == "window":
             out = WindowOut()
         elif os.path.exists(a.fb):
             out = Framebuffer(a.fb)
