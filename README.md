@@ -28,12 +28,29 @@ camera ─► USB grabber ─► Zero 2 W ─► composite ─► VTX ─► gog
            FC UART (MSP / MAVLink: attitude, GPS, battery, RC channels)
 ```
 
+## Cameras
+
+Any of these works; `--video auto` (default) takes a USB device first, otherwise the camera in the Zero's
+own camera connector.
+
+| Camera | How it connects | `--video` | Notes |
+|---|---|---|---|
+| **Pi camera in the Zero's CSI connector** — OV5647 (v1), IMX219 (v2), IMX708 (v3), IMX477 (HQ), IMX290/IMX462 (night) | 22-pin Zero ribbon cable | `auto` or `csi` | no grabber, no USB, lowest latency to the AI; needs `python3-picamera2` (installed by `setup_pi.sh`) |
+| **Analog FPV camera** (Caddx, Foxeer, RunCam …) | USB grabber (EasyCap / UTV007 / MS2106) | `auto` or `/dev/videoN` | PAL forced by default (`--std`) |
+| **USB webcam** (UVC) | USB | `auto` or `/dev/videoN` | MJPEG 640×480@30 |
+| **IP / digital camera** (OpenIPC, RTSP cams, another Pi) | Wi-Fi / Ethernet | `rtsp://…`, `http://…`, `udp://…` | low-latency FFmpeg options set automatically |
+| **HDMI source** (action cam, DJI/Walksnail goggles out) | HDMI→CSI board (TC358743) or USB HDMI capture | `csi` / `/dev/videoN` | |
+| **Video file** | — | `path/to/video.mp4` | loops; for testing the AI and OSD |
+
+The OSD and target lock are the same for every source. Only one camera is used at a time.
+
 ## Hardware
 
 | Part | Notes |
 |---|---|
 | Raspberry Pi Zero 2 W | Raspberry Pi OS (Bookworm/Trixie), 64-bit |
-| USB video grabber (UVC) | must enumerate as `/dev/videoN`. **One device per USB port** — for grabber + Ethernet use a USB hub |
+| Camera | see [Cameras](#cameras); a CSI camera needs no extra parts |
+| USB video grabber (UVC), if the camera is analog | must enumerate as `/dev/videoN`. **One device per USB port** — for grabber + Ethernet use a USB hub |
 | Flight controller | any free UART |
 | VTX / monitor | composite input |
 
@@ -100,7 +117,7 @@ python3 fpv_osd.py --no-ai            # OSD only
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--video` | `auto` | `/dev/videoN`, or the first USB capture device |
+| `--video` | `auto` | `csi`, `/dev/videoN`, `rtsp://…`, a file; auto = USB device, else CSI camera |
 | `--std` | `pal` | grabber input standard: `pal` (720×576, 25 fps), `ntsc` or `auto` |
 | `--uart` / `--baud` | `/dev/serial0` / `0` | serial port; 0 = try common baud rates |
 | `--proto` | `auto` | `mavlink`, `msp` or auto-detect |

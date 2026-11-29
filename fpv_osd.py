@@ -347,54 +347,129 @@ def usb_video_devices():
     return out
 
 
+def csi_camera_present():
+    """A Raspberry Pi camera on the CSI ribbon (OV5647, IMX219, IMX708, ...) usable by Picamera2."""
+    try:
+        from picamera2 import Picamera2
+        return bool(Picamera2.global_camera_info())
+    except Exception:  # noqa: BLE001  (no picamera2 / no libcamera)
+        return False
+
+
+def is_analog(dev):
+    """Analog grabbers (EasyCap, UTV007, MS2106 ...) have TV standards; webcams don't."""
+    r = subprocess.run(["v4l2-ctl", "-d", dev, "--get-standard"], capture_output=True, text=True, check=False)
+    return r.returncode == 0 and "Video Standard" in r.stdout
+
+
 class Grabber(threading.Thread):
+    """Video from any of: analog USB grabber, USB webcam, Pi CSI camera, IP/RTSP stream, video file.
+
+    source: auto | csi | /dev/videoN | rtsp://... | http://... | udp://... | path/to/file.mp4
+    auto = first USB capture device, else the CSI camera. Reconnects forever.
+    """
+
     def __init__(self, source, stop, std="pal"):
         super().__init__(daemon=True)
         self.source, self.stop, self.std = source, stop, std
-        self.frame, self.fid, self.ok = None, 0, False
+        self.frame, self.fid, self.ok, self.kind = None, 0, False, None
         self.lock = threading.Lock()
 
-    def run(self):
-        while not self.stop.is_set():
-            src = self.source
-            if src == "auto":
-                devs = usb_video_devices()
-                if not devs:
-                    self.ok = False
-                    time.sleep(2)
-                    continue
-                src = devs[0]
+    def _put(self, fr):
+        with self.lock:
+            self.frame, self.fid, self.ok = fr, self.fid + 1, True
+
+    def _resolve(self):
+        if self.source != "auto":
+            return self.source
+        devs = usb_video_devices()
+        if devs:
+            return devs[0]
+        if csi_camera_present():
+            return "csi"
+        return None
+
+    def _run_csi(self):
+        from picamera2 import Picamera2
+        cam = Picamera2()
+        size = (720, 576) if self.std != "ntsc" else (720, 480)
+        cam.configure(cam.create_video_configuration(main={"size": size, "format": "RGB888"},
+                                                     buffer_count=2))
+        cam.start()
+        print(f"video: CSI camera {Picamera2.global_camera_info()[0].get('Model', '?')} {size[0]}x{size[1]}",
+              flush=True)
+        self.kind = "CSI"
+        try:
+            while not self.stop.is_set():
+                self._put(cam.capture_array("main"))   # RGB888 in Picamera2 = BGR byte order (OpenCV)
+        finally:
+            cam.stop()
+            cam.close()
+
+    def _run_cv(self, src):
+        stream = "://" in src
+        is_file = not stream and not src.startswith("/dev/video")
+        if stream:
+            # low latency: no buffering, UDP for RTSP unless the URL says otherwise
+            os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;udp|fflags;nobuffer|flags;low_delay")
+            cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
+        elif is_file:
+            cap = cv2.VideoCapture(src)
+        else:
             cap = cv2.VideoCapture(src, cv2.CAP_V4L2)
-            if not cap.isOpened():
-                self.ok = False
-                time.sleep(2)
-                continue
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            if self.std != "auto":
+        if not cap.isOpened():
+            return
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if not stream and not is_file:
+            if is_analog(src) and self.std != "auto":
                 # analog grabbers often start in NTSC: force the TV standard and its frame size
                 subprocess.run(["v4l2-ctl", "-d", src, f"--set-standard={self.std}"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 w, h, fps = (720, 576, 25) if self.std == "pal" else (720, 480, 30)
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-                cap.set(cv2.CAP_PROP_FPS, fps)
-            print(f"video: {src} {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x"
-                  f"{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} ({self.std})", flush=True)
-            bad = 0
-            while not self.stop.is_set():
-                got, fr = cap.read()
-                if not got:
-                    bad += 1
-                    if bad > 25:
-                        break
-                    time.sleep(0.02)
+                self.kind = f"ANALOG {self.std.upper()}"
+            else:
+                # USB webcam: MJPEG so 640x480@30 fits through USB 2.0 without CPU-heavy YUYV
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                w, h, fps = 640, 480, 30
+                self.kind = "USB CAM"
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+            cap.set(cv2.CAP_PROP_FPS, fps)
+        else:
+            self.kind = "IP" if stream else "FILE"
+        period = 1 / (cap.get(cv2.CAP_PROP_FPS) or 25) if is_file else 0
+        print(f"video: {src} {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x"
+              f"{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} ({self.kind})", flush=True)
+        bad = 0
+        while not self.stop.is_set():
+            got, fr = cap.read()
+            if not got:
+                if is_file:                       # loop the file
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                     continue
-                bad = 0
-                with self.lock:
-                    self.frame, self.fid, self.ok = fr, self.fid + 1, True
-            cap.release()
+                bad += 1
+                if bad > 25:
+                    break
+                time.sleep(0.02)
+                continue
+            bad = 0
+            self._put(fr)
+            if period:
+                time.sleep(period)
+        cap.release()
+
+    def run(self):
+        while not self.stop.is_set():
+            src = self._resolve()
+            try:
+                if src == "csi":
+                    self._run_csi()
+                elif src:
+                    self._run_cv(src)
+            except Exception as e:  # noqa: BLE001  (camera unplugged / busy): retry
+                print(f"video error: {e}", flush=True)
             self.ok = False
-            time.sleep(1)
+            time.sleep(2)
 
     def latest(self):
         with self.lock:
@@ -978,7 +1053,8 @@ def compose(base, tm, dets, ai_fps, video_ok, cfg, tgt=None, fol=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--video", default="auto", help="/dev/videoN or auto (first USB capture device)")
+    ap.add_argument("--video", default="auto",
+                    help="auto | csi | /dev/videoN | rtsp://... | file.mp4 (auto: USB device, else CSI camera)")
     ap.add_argument("--model", default=str(HERE / "yolo26n-320-int8.onnx"))
     ap.add_argument("--conf", type=float, default=0.4)
     ap.add_argument("--classes", default="person,car,truck,bus,motorcycle,bicycle",
