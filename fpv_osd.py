@@ -691,6 +691,17 @@ class Targeter:
         self.web = False           # locked from the web page (no radio switch needed)
         self.pick_req = None       # (x, y) 0..1 tapped on the web page, handled on the next update
         self.release_req = False
+        self.vel = (0.0, 0.0)      # target motion in the picture, screen widths/heights per second
+
+    def predicted(self, now=None):
+        """Locked box moved along its recent motion (constant velocity, at most lost_s ahead):
+        where the target should be while it is hidden. For search and display only - never steers."""
+        if not self.locked:
+            return None
+        dt = min((now or time.monotonic()) - self.seen, self.lost_s)
+        x1, y1, x2, y2 = self.locked[1]
+        dx, dy = self.vel[0] * dt, self.vel[1] * dt
+        return [x1 + dx, y1 + dy, x2 + dx, y2 + dy]
 
     def pick(self, x, y):
         """Web page: lock the detection at / nearest to this point of the picture."""
@@ -746,10 +757,11 @@ class Targeter:
             if self.prev != "lock":                      # switch just flipped to LOCK
                 pick = self.cand or cand
                 self.locked = (pick[0], pick[2]) if pick else None
-                self.seen = now
+                self.seen, self.vel = now, (0.0, 0.0)
                 self.cand = None
             elif self.locked and seq != self.seq:        # new detections: follow the target
-                name, box = self.locked
+                name, old = self.locked
+                box = self.predicted(now)                # search where it should be by now
                 bcx, bcy = _center(box)
                 best, best_s = None, 0.0
                 for d in dets:
@@ -762,6 +774,13 @@ class Targeter:
                     if (s > best_s) and (_iou(box, d[2]) > 0.1 or dist < limit):
                         best, best_s = d, s
                 if best:
+                    dt = now - self.seen
+                    if 0.02 < dt < 1.0:
+                        (ox, oy), (nx, ny) = _center(old), _center(best[2])
+                        v = ((nx - ox) / dt, (ny - oy) / dt)
+                        self.vel = (0.6 * self.vel[0] + 0.4 * v[0], 0.6 * self.vel[1] + 0.4 * v[1])
+                    elif dt >= 1.0:
+                        self.vel = (0.0, 0.0)
                     self.locked = (name, best[2])
                     self.seen = now
             if self.locked is None:
@@ -974,6 +993,57 @@ class Streamer(threading.Thread):
             time.sleep(2)
 
 
+class Recorder:
+    """DVR: writes the OSD picture to rec/YYYYmmdd-HHMMSS.avi (MJPEG: cheap on the CPU, any player)."""
+
+    def __init__(self, folder, fps, min_free_mb=300):
+        self.folder, self.fps, self.min_free_mb = Path(folder), fps, min_free_mb
+        self.writer, self.file, self.t0 = None, None, 0.0
+
+    @property
+    def on(self):
+        return self.writer is not None
+
+    def start(self):
+        if self.writer:
+            return
+        self.folder.mkdir(exist_ok=True)
+        import shutil
+        if shutil.disk_usage(self.folder).free < self.min_free_mb * 2 ** 20:
+            print("rec: disk almost full, not recording", flush=True)
+            return
+        self.file = self.folder / time.strftime("%Y%m%d-%H%M%S.avi")
+        self.want = True
+        self.t0 = time.monotonic()
+
+    def stop(self):
+        self.want = False
+        if self.writer:
+            self.writer.release()
+            print(f"rec: saved {self.file}", flush=True)
+        self.writer = None
+
+    def push(self, img):
+        if not getattr(self, "want", False):
+            return
+        if self.writer is None:
+            h, w = img.shape[:2]
+            self.writer = cv2.VideoWriter(str(self.file), cv2.VideoWriter_fourcc(*"MJPG"), self.fps, (w, h))
+        self.writer.write(img)
+        self.n = getattr(self, "n", 0) + 1
+        if self.n % 200 == 0:                    # SD card filling up: stop before the system suffers
+            import shutil
+            if shutil.disk_usage(self.folder).free < self.min_free_mb * 2 ** 20 // 2:
+                print("rec: disk almost full, stopped", flush=True)
+                self.stop()
+
+    def listing(self):
+        if not self.folder.exists():
+            return []
+        files = sorted(self.folder.glob("*.avi"), reverse=True)[:20]
+        return [{"name": p.name, "mb": round(p.stat().st_size / 2 ** 20, 1)} for p in files]
+
+
 class NullOut:
     """No local display: picture only on the web page (--fb none), paced like a real output."""
 
@@ -1128,11 +1198,29 @@ def draw_dets(img, dets, tgt=None):
         text(img, "SEL", (X1 + X2) // 2, Y2 + 20, 0.55, YEL, "c")
     elif tgt.state in ("lock", "lost") and tgt.locked:
         name, box = tgt.locked
+        now = time.monotonic()
+        hidden = now - tgt.seen > 0.45
+        if hidden:                                       # dashed box where the motion model expects it
+            P1, Q1, P2, Q2 = px(tgt.predicted(now))
+            for i in range(P1, P2, 12):
+                line(img, (i, Q1), (min(i + 6, P2), Q1), YEL, 1)
+                line(img, (i, Q2), (min(i + 6, P2), Q2), YEL, 1)
+            for j in range(Q1, Q2, 12):
+                line(img, (P1, j), (P1, min(j + 6, Q2)), YEL, 1)
+                line(img, (P2, j), (P2, min(j + 6, Q2)), YEL, 1)
+            text(img, "PREDICT", (P1 + P2) // 2, Q1 - 6, 0.45, YEL, "c")
         X1, Y1, X2, Y2 = px(box)
-        col = RED if tgt.state == "lock" else YEL
-        cv2.rectangle(img, (X1 - 4, Y1 - 4), (X2 + 4, Y2 + 4), col, 3, cv2.LINE_AA)
+        col = RED if tgt.state == "lock" and not hidden else YEL
+        # lock reticle: corner brackets that "breathe", centre cross, line from the screen centre
+        g = 4 + int(3 * (1 + math.sin(now * 6)))
+        L = max(8, min(X2 - X1, Y2 - Y1) // 3)
+        for (qx, qy, sx, sy) in ((X1 - g, Y1 - g, 1, 1), (X2 + g, Y1 - g, -1, 1),
+                                 (X1 - g, Y2 + g, 1, -1), (X2 + g, Y2 + g, -1, -1)):
+            line(img, (qx, qy), (qx + sx * L, qy), col, 3)
+            line(img, (qx, qy), (qx, qy + sy * L), col, 3)
         tx, ty = (X1 + X2) // 2, (Y1 + Y2) // 2
-        cv2.circle(img, (tx, ty), 5, col, -1, cv2.LINE_AA)
+        line(img, (tx - 7, ty), (tx + 7, ty), col, 2)
+        line(img, (tx, ty - 7), (tx, ty + 7), col, 2)
         line(img, (cx, cy), (tx, ty), col, 1)
         label = f"LOCK {name}" if tgt.state == "lock" else "LOST"
         text(img, label, (X1 + X2) // 2, Y2 + 22, 0.6, col, "c")
@@ -1304,6 +1392,7 @@ def main():
     if a.stream:
         streamer = Streamer(a.stream, (W, H), a.fps, a.stream_kbps, stop)
         streamer.start()
+    rec = Recorder(HERE / "rec", a.fps)
     tgt = Targeter(a.lock_ch, a.sel_ch)       # lock_ch 0: no switch, lock from the web page only
     fol = Follower(a.follow, a.follow_ch, a.follow_speed, a.follow_yaw, a.follow_pitch) if tgt and a.follow != "off" else None
     web = None
@@ -1324,12 +1413,20 @@ def main():
                            else tgt.state) + (" (web)" if tgt.web else ""),
                 "follow_web": bool(fol and not a.follow_ch), "follow_mode": a.follow,
                 "follow": (f"{fol.state} {fol.why}" if fol else "off"),
-                "lock_sw": ch(a.lock_ch), "follow_sw": ch(a.follow_ch)}
+                "lock_sw": ch(a.lock_ch), "follow_sw": ch(a.follow_ch),
+                # raw numbers for the cockpit gauges
+                "n": {"alt": s["alt"], "spd": s["gspeed"], "hdg": s["heading"] if s["heading"] is not None else s["yaw"],
+                      "climb": s["climb"], "volt": s["volt"], "rssi": s["rssi"], "sats": s["sats"],
+                      "roll": s["roll"], "pitch": s["pitch"], "armed": bool(s["armed"]), "live": bool(live),
+                      "tstate": tgt.state, "fstate": fol.state if fol else "off",
+                      "rec": rec.on, "rec_s": int(time.monotonic() - rec.t0) if rec.on else 0}}
 
         def sources():
             src = ["auto", "csi"] + usb_video_devices()
             return src + ["rtsp://192.168.1.10:554/stream"]
         actions = {"pick": tgt.pick, "release": tgt.release,
+                   "rec": lambda on: rec.start() if on else rec.stop(), "recordings": rec.listing,
+                   "rec_dir": rec.folder,
                    "follow": (fol.web_follow if fol and not a.follow_ch else None)}
         web = WebUI(a.web, ap, a, state, sources, actions)
         web.start()
@@ -1356,6 +1453,7 @@ def main():
                 web.set_frame(img)
             if streamer:
                 streamer.push(img)
+            rec.push(img)
             out.show(img)
             nxt += period
             delay = nxt - time.monotonic()
@@ -1366,6 +1464,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        rec.stop()
         stop.set()
 
 

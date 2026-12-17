@@ -4,3 +4,4 @@ wheels/
 __pycache__/
 *.pyc
 config.json
+rec/

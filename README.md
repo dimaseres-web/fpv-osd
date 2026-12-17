@@ -4,6 +4,8 @@
 > повний OSD з телеметрією польотника (Betaflight MSP / ArduPilot MAVLink), захоплення цілі
 > тумблером з пульта, безпечне автостеження за ціллю, вихід на аналоговий відеопередавач. Спробувати без заліза: `python fpv_osd.py --demo --fb window`.
 
+![demo](docs/demo.gif)
+
 | Select | Lock | Follow | OSD |
 |---|---|---|---|
 | ![select](docs/osd-select.png) | ![lock](docs/osd-lock.png) | ![follow](docs/osd-follow.png) | ![osd](docs/osd-off.png) |
@@ -100,7 +102,10 @@ and a `yolo26n-320.names.txt` file with one class name per line (COCO order).
 
 ## Web settings page
 
-Open **http://&lt;zero-address&gt;:8080** from a phone or laptop on the same Wi-Fi:
+Open **http://&lt;zero-address&gt;:8080** from a phone or laptop on the same Wi-Fi. It is a dark
+"cockpit" page that works on a phone: status pills (link, armed, mode, target, follow), speed / heading /
+altitude / climb / battery / RSSI / satellites / AI fps tiles, an artificial horizon, and tabs for status,
+settings and recordings.
 
 - live OSD picture (~8 fps) — see what the drone sees without goggles;
 - status: video source, AI fps, telemetry, battery, RSSI, GPS, target and follow state, switch positions;
@@ -109,7 +114,10 @@ Open **http://&lt;zero-address&gt;:8080** from a phone or laptop on the same Wi-
   second, so closing the page, switching tabs or losing Wi-Fi stops following within 2.5 s. ArduPilot still
   has to be in GUIDED, and all the other hold rules apply;
 - every setting (camera, PAL/NTSC, AI classes and threshold, UART, lock/follow channels…) with a
-  *Save & restart* button. Settings go to `config.json`; command-line options still override it.
+  *Save & restart* button. Settings go to `config.json`; command-line options still override it;
+- **REC** — DVR: records the OSD picture (what you see in the goggles, with boxes and telemetry) to
+  `rec/YYYYmmdd-HHMMSS.avi` (MJPEG, plays anywhere). The **DVR** tab lists recordings for download.
+  It refuses to start with less than 300 MB free and stops by itself below 150 MB.
 
 Turn it off with `--web 0`.
 
@@ -177,6 +185,12 @@ Assign a 3-position switch on the radio to the `--lock-ch` channel:
 | low | off |
 | middle | **SELECT** — yellow frame on the candidate (nearest to centre, or moved with the `--sel-ch` pot) |
 | high | **LOCK** — red frame follows the target, line from the centre, `dx/dy` offset shown; **LOST** if not seen for 1.5 s |
+
+The tracker keeps a motion model of the target (its speed across the picture). When the target is briefly
+hidden — behind a tree, a car, a missed detection — it searches where the target should be *now*, not where
+it was last seen, and the OSD draws a dashed **PREDICT** box there. So a walking person who disappears for
+half a second is picked up again on the other side. The prediction is only used for search and display:
+auto-follow never steers on a predicted position (it holds with TARGET HIDDEN).
 
 RC channels are read from the FC (MSP_RC on Betaflight, RC_CHANNELS on MAVLink), so nothing extra
 needs wiring.
