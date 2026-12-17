@@ -186,7 +186,14 @@ Assign a 3-position switch on the radio to the `--lock-ch` channel:
 | middle | **SELECT** — yellow frame on the candidate (nearest to centre, or moved with the `--sel-ch` pot) |
 | high | **LOCK** — red frame follows the target, line from the centre, `dx/dy` offset shown; **LOST** if not seen for 1.5 s |
 
-The tracker keeps a motion model of the target (its speed across the picture). When the target is briefly
+Between AI results (the detector runs at ~4 fps on a Zero, the video at 15) the locked box is moved on
+every video frame by template matching: the target's patch is cut from the exact frame the AI boxed and
+searched for around where it should be now. That also catches up the AI's own delay. In a synthetic test
+(target crossing the picture at 1.3 screen widths/s, AI every 4th frame, 3 frames late) the box error fell
+from 17 px to 0.5 px, so the auto-follow steers on where the target is, not where it was a quarter second
+ago. Only the box position comes from the matcher; "target seen" is still decided by the AI alone.
+
+The tracker also keeps a motion model of the target (its speed across the picture). When the target is briefly
 hidden — behind a tree, a car, a missed detection — it searches where the target should be *now*, not where
 it was last seen, and the OSD draws a dashed **PREDICT** box there. So a walking person who disappears for
 half a second is picked up again on the other side. The prediction is only used for search and display:

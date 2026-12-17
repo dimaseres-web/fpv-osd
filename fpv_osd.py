@@ -578,6 +578,7 @@ class Detector(threading.Thread):
             dt = max(time.monotonic() - t0, 1e-3)
             with self.lock:
                 self.dets = dets
+                self.dframe = frame                     # the picture these boxes belong to (for the tracker)
                 self.seq += 1
                 self.fps = 1 / dt if self.fps == 0 else self.fps * 0.8 + 0.2 / dt
 
@@ -685,20 +686,23 @@ class Targeter:
         self.state = "off"         # off / select / lock / lost / none
         self.cand = None           # (name, p, box) highlighted in select mode
         self.locked = None         # (name, box) followed in lock mode
-        self.seen = 0.0
+        self.seen, self.seen_seq = 0.0, -1
+        self.ai_box, self.box_t = None, 0.0      # last AI-confirmed box; when the shown box last moved
         self.seq = -1
         self.prev = "off"
         self.web = False           # locked from the web page (no radio switch needed)
         self.pick_req = None       # (x, y) 0..1 tapped on the web page, handled on the next update
         self.release_req = False
         self.vel = (0.0, 0.0)      # target motion in the picture, screen widths/heights per second
+        self.tpl = None            # tracker template: (gray patch, scale, seq it was taken from)
+        self.tscore = 0.0
 
     def predicted(self, now=None):
         """Locked box moved along its recent motion (constant velocity, at most lost_s ahead):
         where the target should be while it is hidden. For search and display only - never steers."""
         if not self.locked:
             return None
-        dt = min((now or time.monotonic()) - self.seen, self.lost_s)
+        dt = min((now or time.monotonic()) - self.box_t, self.lost_s)
         x1, y1, x2, y2 = self.locked[1]
         dx, dy = self.vel[0] * dt, self.vel[1] * dt
         return [x1 + dx, y1 + dy, x2 + dx, y2 + dy]
@@ -735,7 +739,8 @@ class Targeter:
                 return 0.0 if x1 <= x <= x2 and y1 <= y <= y2 else math.hypot(_center(d[2])[0] - x, _center(d[2])[1] - y)
             hit = min(dets, key=miss) if dets else None
             if hit and miss(hit) < 0.15:
-                self.locked, self.seen = (hit[0], hit[2]), now
+                self.locked, self.seen, self.seen_seq = (hit[0], hit[2]), now, seq
+                self.ai_box, self.box_t, self.vel = hit[2], now, (0.0, 0.0)
                 self.web = self.web or mode == "off"
                 mode, self.prev = "lock", "lock"         # take this one, don't re-pick the candidate
         sel = self._ch(rc, self.sel_ch)
@@ -757,10 +762,12 @@ class Targeter:
             if self.prev != "lock":                      # switch just flipped to LOCK
                 pick = self.cand or cand
                 self.locked = (pick[0], pick[2]) if pick else None
-                self.seen, self.vel = now, (0.0, 0.0)
+                self.seen, self.vel, self.seen_seq = now, (0.0, 0.0), seq
+                self.ai_box, self.box_t = (pick[2] if pick else None), now
                 self.cand = None
             elif self.locked and seq != self.seq:        # new detections: follow the target
-                name, old = self.locked
+                name = self.locked[0]
+                old = self.ai_box or self.locked[1]
                 box = self.predicted(now)                # search where it should be by now
                 bcx, bcy = _center(box)
                 best, best_s = None, 0.0
@@ -781,14 +788,59 @@ class Targeter:
                         self.vel = (0.6 * self.vel[0] + 0.4 * v[0], 0.6 * self.vel[1] + 0.4 * v[1])
                     elif dt >= 1.0:
                         self.vel = (0.0, 0.0)
-                    self.locked = (name, best[2])
-                    self.seen = now
+                    self.locked, self.ai_box, self.box_t = (name, best[2]), best[2], now
+                    self.seen, self.seen_seq = now, seq
             if self.locked is None:
                 self.state = "none"
             else:
                 self.state = "lock" if now - self.seen < self.lost_s else "lost"
         self.prev, self.seq = mode, seq
         return self
+
+    def track(self, img, dframe=None, seq=0):
+        """Moves the locked box on every video frame between AI results (the AI runs at ~4 fps, video
+        at 15): template matching of the target's patch around where it should be. The template is cut
+        from the very frame the AI boxed, so the AI's own delay is caught up too. Only the box position
+        is refreshed; `seen` stays AI-only, so TARGET HIDDEN / LOST still work as before."""
+        if self.state != "lock" or not self.locked:
+            self.tpl = None
+            return
+        if self.seen_seq == seq and (self.tpl is None or self.tpl[2] != seq):
+            src = dframe if dframe is not None else img
+            self.tpl = self._cut(src, self.locked[1]) + (seq,) if src is not None else None
+        if self.tpl is None:
+            return
+        patch, sc, _ = self.tpl
+        h, w = img.shape[:2]
+        x1, y1, x2, y2 = self.predicted()
+        bw, bh = x2 - x1, y2 - y1
+        X1, Y1 = int(max(0, (x1 - bw) * w)), int(max(0, (y1 - bh * 0.5) * h))
+        X2, Y2 = int(min(w, (x2 + bw) * w)), int(min(h, (y2 + bh * 0.5) * h))
+        if X2 - X1 < 8 or Y2 - Y1 < 8:
+            return
+        roi = cv2.cvtColor(img[Y1:Y2, X1:X2], cv2.COLOR_BGR2GRAY)
+        roi = cv2.resize(roi, (max(1, round((X2 - X1) * sc * w / max(1, w))), max(1, round((Y2 - Y1) * sc))))
+        if roi.shape[0] < patch.shape[0] or roi.shape[1] < patch.shape[1]:
+            return
+        res = cv2.matchTemplate(roi, patch, cv2.TM_CCOEFF_NORMED)
+        _, score, _, (mx, my) = cv2.minMaxLoc(res)
+        self.tscore = score
+        if score < 0.55:                                  # not sure: leave it to the AI / prediction
+            return
+        nx1, ny1 = (X1 + mx / sc) / w, (Y1 + my / sc) / h
+        self.locked = (self.locked[0], [nx1, ny1, nx1 + bw, ny1 + bh])
+        self.box_t = time.monotonic()
+
+    @staticmethod
+    def _cut(img, box):
+        h, w = img.shape[:2]
+        x1, y1, x2, y2 = box
+        X1, Y1, X2, Y2 = int(x1 * w), int(y1 * h), int(x2 * w), int(y2 * h)
+        if X2 - X1 < 4 or Y2 - Y1 < 4:
+            return None, 1.0
+        sc = min(1.0, 40 / max(X2 - X1, Y2 - Y1))     # target patch ~40 px: fast, still distinctive
+        g = cv2.cvtColor(img[Y1:Y2, X1:X2], cv2.COLOR_BGR2GRAY)
+        return cv2.resize(g, (max(4, round((X2 - X1) * sc)), max(4, round((Y2 - Y1) * sc)))), sc
 
     def offset(self):
         """Target centre relative to screen centre, -1..1 per axis (for steering later)."""
@@ -1443,6 +1495,8 @@ def main():
             dets = dets if ok else []
             if tgt:
                 tgt.update(tm.snapshot()["rc"], dets, seq)
+                if ok:
+                    tgt.track(base, getattr(det, "dframe", None), seq)
             if fol:
                 cmd = fol.update(tm, tgt, seq, ok)
                 if cmd:
